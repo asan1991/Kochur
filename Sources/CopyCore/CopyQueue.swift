@@ -18,6 +18,8 @@ public struct QueueRow: Identifiable, Equatable, Sendable {
     public let to: String
     public let kind: JobKind
     public let state: State
+    /// Папка назначения целиком, без сокращений.
+    public let destination: String
     /// Где лежит готовый объект. Пусто, пока он не скопирован.
     public let result: String?
     /// Короткое пояснение вместо путей: «уже есть, совпадает».
@@ -40,6 +42,8 @@ public final class CopyQueue {
 
     @ObservationIgnored public var onStart: () -> Void = {}
     @ObservationIgnored public var onFinish: (JobReport) -> Void = { _ in }
+    /// Строки законченного задания: для истории.
+    @ObservationIgnored public var onRows: ([QueueRow]) -> Void = { _ in }
     /// В папке уже есть другой объект с таким именем. Вызывается из рабочего потока и ждёт ответа.
     @ObservationIgnored public var onConflict: ((Conflict) -> ConflictAnswer?)?
     /// Очередь опустела.
@@ -152,9 +156,11 @@ public final class CopyQueue {
             let isGood = report.outcome == .verified || report.outcome == .renamed
             let verified = current.progress.verifiedSources
             // После общего сбоя недокопированное удалено, поэтому галочек нет ни у чего.
-            finished += rows(of: current, report.results ?? []) { index in
+            let new = rows(of: current, report.results ?? []) { index in
                 isGood || (report.outcome == .problems && verified.contains(index)) ? .done : .failed
             }
+            finished += new
+            onRows(new)
         }
         current = nil
         isPaused = false
@@ -176,6 +182,7 @@ public final class CopyQueue {
                 id: "\(job.id)-\(index)", jobID: job.id, path: url.path, name: url.lastPathComponent,
                 from: Self.short(url.deletingLastPathComponent().path), to: Self.short(job.destination.path),
                 kind: job.kind, state: state(index),
+                destination: job.destination.path,
                 result: results.indices.contains(index) && !results[index].isEmpty ? results[index] : nil, isSame: same.contains(index))
         }
     }

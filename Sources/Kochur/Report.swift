@@ -12,6 +12,7 @@ extension JobReport {
     }
 
     var headline: String {
+        if isAllSame == true { return "Уже есть, совпадает" }
         switch outcome {
         case .verified, .renamed: return kind == .move ? "Перемещение завершено" : "Копирование завершено"
         case .problems: return kind == .move ? "Перемещено с ошибками" : "Скопировано не всё"
@@ -22,6 +23,9 @@ extension JobReport {
 
     var details: String {
         let what = "\(source.name): \(Format.files(source.files)), \(Format.bytes(source.bytes))."
+        if isAllSame == true {
+            return what + (kind == .move ? " Точно такое же уже лежало в папке, копировать было нечего. Оригиналы, которые совпали, убраны." : " Точно такое же уже лежит в папке, копировать нечего.")
+        }
         switch outcome {
         case .verified:
             // У папки без файлов и у ссылки сверять нечего.
@@ -30,7 +34,7 @@ extension JobReport {
         case .problems:
             return what + " Ошибок: \(problems.count)." + (kind == .move ? " Проверьте список: что-то могло остаться на прежнем месте." : "")
         case .failed: return "\(problems.first ?? "Неизвестная ошибка"). Исходные файлы на месте."
-        case .cancelled: return what
+        case .cancelled: return notices?.last ?? what
         }
     }
 }

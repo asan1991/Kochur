@@ -25,6 +25,8 @@ enum Palette {
     static let window = Color(red: 0.094, green: 0.11, blue: 0.137)
     static let teal = Color(red: 0.353, green: 0.784, blue: 0.69)
     static let green = Color(red: 0.55, green: 0.85, blue: 0.42)
+    /// График на паузе.
+    static let paused = Color(red: 1, green: 0.722, blue: 0.4)
     static func tint(_ phase: JobPhase) -> Color { phase == .verifying ? green : teal }
 }
 
@@ -53,6 +55,7 @@ struct StatusView: View {
     let settings: AppSettings
     let drop: ([URL]) -> Void
     let openSettings: () -> Void
+    let openHistory: () -> Void
     @State private var isTargeted = false
 
     var body: some View {
@@ -62,9 +65,9 @@ struct StatusView: View {
                 if let job = queue.current {
                     ActiveJob(queue: queue, job: job, openSettings: openSettings)
                 } else if let report = queue.lastReport {
-                    FinishedJob(report: report, openSettings: openSettings)
+                    FinishedJob(report: report, openSettings: openSettings, openHistory: openHistory)
                 } else {
-                    Welcome(isIntercepting: settings.interceptsPaste, openSettings: openSettings)
+                    Welcome(isIntercepting: settings.interceptsPaste, openSettings: openSettings, openHistory: openHistory)
                 }
             }
             .padding(EdgeInsets(top: 0, leading: 14 * scale, bottom: 6 * scale, trailing: 14 * scale))
@@ -160,7 +163,7 @@ private struct ActiveJob: View {
             let speedScale = SpeedScale(peak: queue.samples.map(\.speed).max() ?? 0)
             HStack(spacing: 5 * scale) {
                 SpeedAxis(speedScale: speedScale)
-                SpeedGraph(samples: queue.samples, fraction: queue.fraction, tint: tint, top: speedScale.top)
+                SpeedGraph(samples: queue.samples, fraction: queue.fraction, tint: queue.isPaused ? Palette.paused : tint, top: speedScale.top)
             }
             .frame(maxHeight: .infinity)
             HStack(alignment: .top, spacing: 8 * scale) {
@@ -233,6 +236,7 @@ private struct QueueLine: View, Equatable {
                 Text(row.name).font(.system(size: 12 * scale, weight: .semibold)).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(row.state == .active ? AnyShapeStyle(tint) : AnyShapeStyle(.primary))
                 HStack(spacing: 4 * scale) {
+                    if row.isSame { Text("уже есть, совпадает").foregroundStyle(Palette.green).fixedSize() }
                     Text(row.from).lineLimit(1).truncationMode(.middle)
                     Image(systemName: "arrow.right").font(.system(size: 8 * scale, weight: .semibold))
                         .accessibilityLabel(row.kind == .move ? "перемещение в" : "копирование в")
@@ -241,6 +245,9 @@ private struct QueueLine: View, Equatable {
                 .font(.system(size: 10 * scale)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
+            if row.state == .done || row.state == .failed {
+                FileActions(source: row.path, result: row.result, destination: row.destination, size: 12 * scale)
+            }
             mark
         }
         .padding(.horizontal, 8 * scale)
@@ -268,6 +275,7 @@ private struct QueueLine: View, Equatable {
 private struct FinishedJob: View {
     let report: JobReport
     let openSettings: () -> Void
+    let openHistory: () -> Void
     @Environment(\.scale) private var scale
 
     var body: some View {
@@ -281,10 +289,11 @@ private struct FinishedJob: View {
                     Text(report.details).font(.system(size: 12 * scale)).foregroundStyle(.secondary).lineLimit(4)
                 }
             }
-            if !report.problems.isEmpty {
+            let notes = report.problems + (report.notices ?? [])
+            if !notes.isEmpty {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4 * scale) {
-                        ForEach(Array(report.problems.enumerated()), id: \.offset) { Text($0.element).textSelection(.enabled) }
+                        ForEach(Array(notes.enumerated()), id: \.offset) { Text($0.element).textSelection(.enabled) }
                     }
                     .font(.system(size: 11 * scale)).frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -299,6 +308,7 @@ private struct FinishedJob: View {
                     Button("Показать в Finder") { Finder.reveal(report.resultPaths) }.buttonStyle(PlainButton(isMain: false))
                 }
                 Spacer()
+                IconButton("clock.arrow.circlepath", "История копирования", size: 13 * scale, action: openHistory)
                 SettingsButton(action: openSettings)
             }
         }
@@ -308,6 +318,7 @@ private struct FinishedJob: View {
 private struct Welcome: View {
     let isIntercepting: Bool
     let openSettings: () -> Void
+    let openHistory: () -> Void
     @Environment(\.scale) private var scale
 
     var body: some View {
@@ -323,6 +334,7 @@ private struct Welcome: View {
             Spacer(minLength: 0)
             HStack {
                 Button("Настройки", action: openSettings).buttonStyle(PlainButton(isMain: false))
+                Button("История", action: openHistory).buttonStyle(PlainButton(isMain: false))
                 Spacer()
             }
         }

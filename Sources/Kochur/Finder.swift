@@ -19,6 +19,19 @@ enum Finder {
         return .failure(code == -1743 ? .noPermission : .noFolder)
     }
 
+    static func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+
+    /// Открывает папку и выделяет в ней объект, если он ещё там.
+    static func open(_ folder: String, selecting path: String?) {
+        if let path, exists(path) { reveal([path]) } else { NSWorkspace.shared.open(URL(fileURLWithPath: folder, isDirectory: true)) }
+    }
+
+    /// Кладёт сам файл в буфер обмена, как ⌘C в Finder.
+    static func copy(_ path: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([URL(fileURLWithPath: path) as NSURL])
+    }
+
     static func reveal(_ paths: [String]) {
         NSWorkspace.shared.activateFileViewerSelecting(paths.map { URL(fileURLWithPath: $0) })
     }
@@ -44,6 +57,7 @@ final class FinderPaste {
             var key = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &key)
+            guard key.id == 1 || key.id == 2 else { return OSStatus(eventNotHandledErr) }
             let paste = Unmanaged<FinderPaste>.fromOpaque(context!).takeUnretainedValue()
             let kind: JobKind = key.id == 2 ? .move : .copy
             // Сначала отпускаем обработчик клавиш, потом работаем.

@@ -1,5 +1,6 @@
 import AppKit
 import CopyCore
+import HistoryKit
 import SwiftUI
 
 @MainActor
@@ -10,16 +11,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let drag = DragCatcher()
     private let notifier = Notifier()
     private let updates = Updates()
+    private let hotKey = HotKey()
+    private let watcher: ClipWatcher
+    private let operations: OperationStore
+    private var clipPanel: ClipPanel?
+    private var historyWindow: NSWindow?
+    private var cleaning: Timer?
     private var status: StatusWindow?
     private var settingsWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var isUpdating = false
 
+    override init() {
+        // У проверочных сборок другое имя, поэтому их данные лежат отдельно.
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "io.github.asan1991.kochur")
+        let settings = settings
+        watcher = ClipWatcher(store: ClipStore(
+            vault: Vault(folder: support.appendingPathComponent("Clipboard")), retention: settings.keepsClipboard ? settings.clipboardRetention : .untilQuit))
+        operations = OperationStore(vault: Vault(folder: support.appendingPathComponent("Operations")), retention: settings.operationRetention)
+        super.init()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         makeMainMenu()
         status = StatusWindow(queue: queue, settings: settings, content: StatusView(
             queue: queue, settings: settings, drop: { [weak self] in self?.chooseDestination(for: $0, kind: .copy) },
-            openSettings: { [weak self] in self?.openSettings() }))
+            openSettings: { [weak self] in self?.openSettings() }, openHistory: { [weak self] in self?.openHistory() }))
+        clipPanel = ClipPanel(
+            watcher: watcher, settings: settings, openWindow: { [weak self] in self?.status?.show(activate: true) },
+            openSettings: { [weak self] in self?.openSettings() })
+        hotKey.onPress = { [weak self] in self?.clipPanel?.toggle(under: nil) }
+        queue.onRows = { [weak self] rows in self?.remember(rows) }
+        // Срок хранения истекает и тогда, когда ничего не копируют.
+        cleaning = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.watcher.store.purge()
+                self?.operations.purge()
+            }
+        }
+        cleaning?.tolerance = 10
+        refreshIcon()
         queue.onStart = { [weak self] in self?.status?.show(activate: false) }
         queue.onFinish = { [weak self] report in
             guard let self, settings.notifies else { return }
@@ -51,6 +83,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             status?.show(activate: true)
         }
         recall()
+    }
+
+    private func remember(_ rows: [QueueRow]) {
+        let now = Date()
+        operations.add(rows.map {
+            Operation(date: now, isMove: $0.kind == .move, name: $0.name, source: $0.path, destination: $0.destination, result: $0.result, isGood: $0.state == .done, isSame: $0.isSame)
+        })
+    }
+
+    /// После обновления macOS помнит прежние сведения о программе, в том числе версию без иконки.
+    /// Поэтому новая версия один раз просит прочитать их заново: иначе в уведомлениях остаётся пустой значок.
+    private func refreshIcon() {
+        let version = Updates.version.description
+        guard UserDefaults.standard.string(forKey: "registeredVersion") != version else { return }
+        UserDefaults.standard.set(version, forKey: "registeredVersion")
+        LSRegisterURL(Bundle.main.bundleURL as CFURL, true)
     }
 
     /// Перед перезапуском ради обновления запоминает итог, чтобы он не исчез с экрана.
@@ -158,7 +206,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func openSettings() {
         if settingsWindow == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(settings: settings, updates: updates)))
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(
+                settings: settings, updates: updates, watcher: watcher, openHistory: { [weak self] in self?.openHistory() })))
             window.title = "Настройки Kochur"
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false
@@ -169,7 +218,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
+    private func openHistory() {
+        if historyWindow == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: OperationsView(store: operations)))
+            window.title = "История копирования"
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            window.setContentSize(NSSize(width: 580, height: 440))
+            window.isReleasedWhenClosed = false
+            window.center()
+            historyWindow = window
+        }
+        NSApp.activate()
+        historyWindow?.makeKeyAndOrderFront(nil)
+    }
+
     private func applySettings() {
+        operations.retention = settings.operationRetention
+        watcher.excluded = settings.excludedApps
+        watcher.run(settings.keepsClipboard)
+        if settings.keepsClipboard {
+            watcher.store.retention = settings.clipboardRetention
+        } else {
+            // Историю выключили: уже собранное стирается.
+            clipPanel?.close()
+            watcher.store.clear()
+            watcher.store.retention = .untilQuit
+        }
+        hotKey.set(settings.keepsClipboard ? settings.clipboardKey : nil)
         status?.applySettings()
         paste.isEnabled = settings.interceptsPaste
         drag.run(settings.interceptsDrag)
@@ -187,10 +262,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func makeStatusItem() -> NSStatusItem {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Kochur")
+        item.button?.target = self
+        item.button?.action = #selector(clickIcon)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        return item
+    }
+
+    /// Левый щелчок открывает историю буфера обмена, правый – меню.
+    @objc private func clickIcon() {
+        let event = NSApp.currentEvent
+        let isRight = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        guard isRight || !settings.keepsClipboard, let statusItem else {
+            clipPanel?.toggle(under: statusItem?.button)
+            return
+        }
         let menu = NSMenu()
         menu.delegate = self
-        item.menu = menu
-        return item
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        // Меню закрылось: следующий левый щелчок снова откроет историю.
+        statusItem.menu = nil
     }
 
     /// Главное меню на экране не видно, но его сочетания клавиш работают, пока окно программы впереди.
@@ -217,6 +308,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Показать окно", #selector(openWindow))
         if queue.isBusy { add(queue.isPaused ? "Продолжить" : "Пауза", #selector(togglePause)) }
         if queue.lastReport?.canSnapshot == true { add("Скриншот последней копии", #selector(snapshot)) }
+        if settings.keepsClipboard {
+            add("История буфера обмена", #selector(showClips))
+            add(watcher.isPaused ? "Продолжить запись буфера" : "Приостановить запись буфера", #selector(toggleClips))
+        }
+        add("История копирования", #selector(showHistory))
         menu.addItem(.separator())
         add("Настройки…", #selector(showSettings))
         add("Проверить обновления", #selector(checkUpdates))
@@ -224,6 +320,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Выйти", #selector(quit))
     }
 
+    @objc private func showClips() { clipPanel?.toggle(under: statusItem?.button) }
+    @objc private func toggleClips() { watcher.isPaused.toggle() }
+    @objc private func showHistory() { openHistory() }
     @objc private func openWindow() { status?.show(activate: true) }
     @objc private func showSettings() { openSettings() }
     @objc private func togglePause() { queue.togglePause() }

@@ -1,10 +1,13 @@
 import AppKit
+import HistoryKit
 import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
     @Bindable var settings: AppSettings
     let updates: Updates
+    let watcher: ClipWatcher
+    let openHistory: () -> Void
     @State private var startsAtLogin = SMAppService.mainApp.status == .enabled
     @State private var isPermitted = DragCatcher.isPermitted
 
@@ -45,6 +48,33 @@ struct SettingsView: View {
                 Toggle("Показывать уведомление", isOn: $settings.notifies)
                 Toggle("Со звуком", isOn: $settings.playsSound).disabled(!settings.notifies)
             }
+            Section("Буфер обмена") {
+                Toggle("Вести историю буфера обмена", isOn: $settings.keepsClipboard)
+                if settings.keepsClipboard {
+                    AccessNote(watcher: watcher)
+                    LabeledContent("Открыть историю") { KeyRecorder(combo: $settings.clipboardKey) }
+                    Picker("Показывать", selection: $settings.clipboardAsIcons) {
+                        Text("Списком").tag(false)
+                        Text("Значками").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Хранить", selection: $settings.clipboardRetention) { ForEach(Retention.allCases) { Text($0.title).tag($0) } }
+                    DisclosureGroup("Не сохранять из программ (\(settings.excludedApps.count))") {
+                        ForEach(settings.excludedApps, id: \.self) { id in
+                            LabeledContent(Self.appName(id)) { Button("Убрать") { settings.excludedApps.removeAll { $0 == id } } }
+                        }
+                        Button("Добавить программу…", action: addApp)
+                    }
+                    Text("История зашифрована, и открыть её можно только на этом Mac. Пароль, который программа не пометила как секретный, распознать нельзя: перед его копированием запись можно приостановить. Если выключить историю, собранное сотрётся.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Section("История копирования") {
+                Picker("Хранить", selection: $settings.operationRetention) {
+                    ForEach(Retention.allCases.filter { $0 != .hour }) { Text($0.title).tag($0) }
+                }
+                Button("Открыть историю", action: openHistory)
+            }
             Section("Программа") {
                 Toggle("Значок в строке меню", isOn: $settings.showsMenuIcon)
                 Toggle("Запускать вместе с Mac", isOn: Binding(get: { startsAtLogin }, set: { setLogin($0) }))
@@ -71,8 +101,23 @@ struct SettingsView: View {
             // Человек мог вернуться из настроек macOS, где дал разрешение.
             isPermitted = DragCatcher.isPermitted
             startsAtLogin = SMAppService.mainApp.status == .enabled
+            watcher.refreshAccess()
             settings.onChange()
         }
+    }
+
+    private static func appName(_ id: String) -> String {
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return id }
+        return FileManager.default.displayName(atPath: app.path)
+    }
+
+    private func addApp() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.prompt = "Добавить"
+        guard panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier, !settings.excludedApps.contains(id) else { return }
+        settings.excludedApps.append(id)
     }
 
     private func setLogin(_ isOn: Bool) {
