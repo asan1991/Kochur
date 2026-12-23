@@ -25,8 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, settings.notifies else { return }
             notifier.show(report, sound: settings.playsSound)
         }
+        queue.onLateConflict = { kind, source, taken in
+            // Рабочий поток ждёт ответа, окно при этом живёт.
+            DispatchQueue.main.sync { MainActor.assumeIsolated { ConflictQuestion.ask(kind, source, taken.deletingLastPathComponent(), left: 1, name: taken.lastPathComponent)?.0 } }
+        }
         queue.onIdle = { [weak self] in
-            self?.status?.rest(true)
+            self?.status?.settle()
             self?.updates.installSoon()
         }
         notifier.onScreenshot = { Snapshot.save($0) }
@@ -35,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         notifier.start()
         paste.onPaste = { [weak self] kind, files in self?.pasteFromFinder(kind, files) }
-        drag.onDrop = { [weak self] kind, files, folder in self?.queue.add(kind, files, to: folder) }
+        drag.onDrop = { [weak self] kind, files, folder in self?.add(kind, files, to: folder) }
         updates.isIdle = { [weak self] in self?.queue.isBusy == false && NSApp.modalWindow == nil }
         updates.beforeRestart = { [weak self] in self?.remember() }
         NSApp.servicesProvider = self
@@ -60,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.removeObject(forKey: "beforeUpdate")
         if let report = try? JSONDecoder().decode(JobReport.self, from: data) { queue.restore(report) }
         status?.show(activate: false)
-        status?.rest(true)
+        status?.settle()
     }
 
     /// Программу открыли ещё раз. Если значок в строке меню выключен, это способ добраться до настроек.
@@ -92,9 +96,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func pasteFromFinder(_ kind: JobKind, _ files: [URL]) {
         switch Finder.currentFolder() {
-        case .success(let folder): queue.add(kind, files, to: folder)
+        case .success(let folder): add(kind, files, to: folder)
         case .failure(let error): explain(error)
         }
+    }
+
+    /// Ставит задание в очередь. Если имя в папке уже занято, сначала спрашивает, что делать.
+    private func add(_ kind: JobKind, _ files: [URL], to folder: URL) {
+        let taken = NameConflict.find(files, in: folder)
+        guard let choices = NameConflict.resolve(taken, in: folder, ask: { ConflictQuestion.ask(kind, $0, folder, left: $1) }) else { return }
+        let chosen = files.filter { choices[$0] != .skip }
+        if !chosen.isEmpty { queue.add(kind, chosen, to: folder, choices: choices) }
     }
 
     private func explain(_ error: Finder.Failure) {
@@ -133,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.accessoryView = box
         panel.isAccessoryViewDisclosed = true
         guard panel.runModal() == .OK, let folder = panel.url else { return }
-        queue.add(move.state == .on ? .move : .copy, files, to: folder)
+        add(move.state == .on ? .move : .copy, files, to: folder)
     }
 
     @objc func copyFiles(_ board: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString>) {

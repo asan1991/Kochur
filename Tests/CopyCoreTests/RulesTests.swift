@@ -119,3 +119,177 @@ import Testing
         #expect(queue.rows.map(\.state) == [.failed, .done])
     }
 }
+
+@Suite struct SpeedScaleTests {
+    @Test func unitFollowsSpeed() {
+        #expect(SpeedScale(peak: 0).unit == "кБ/с")
+        #expect(SpeedScale(peak: 45_000_000).labels == ["0", "20", "40", "60"] && SpeedScale(peak: 45_000_000).unit == "МБ/с")
+        #expect(SpeedScale(peak: 2_030_000_000).labels == ["0", "1", "2", "3"] && SpeedScale(peak: 2_030_000_000).unit == "ГБ/с")
+        for peak in [1.0, 999, 5e4, 3.3e5, 8e7, 9.9e8, 1.2e10] { #expect(SpeedScale(peak: peak).top > peak) }
+    }
+}
+
+/// Имя уже занято. Корзина здесь поддельная: папка внутри временной.
+@Suite struct ConflictTests {
+    private let base: URL, from: URL, to: URL, bin: URL
+    init() throws {
+        base = FileManager.default.temporaryDirectory.appendingPathComponent("kochur-conflict-\(UUID().uuidString)").resolvingSymlinksInPath()
+        (from, to, bin) = (base.appendingPathComponent("from"), base.appendingPathComponent("to"), base.appendingPathComponent("bin"))
+        for folder in [from, to, bin] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    }
+    private func write(_ text: String, _ url: URL) throws -> URL { try Data(text.utf8).write(to: url); return url }
+    private func read(_ folder: URL, _ name: String) -> String? { try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8) }
+    private func names(_ folder: URL) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+    private func job(_ kind: JobKind, _ files: [URL], _ choice: ConflictChoice?) -> CopyJob {
+        let job = CopyJob(kind: kind, sources: files, destination: to, choices: choice.map { choice in Dictionary(files.map { ($0, choice) }) { a, _ in a } } ?? [:])
+        job.hasTrash = { _ in true }
+        let bin = bin
+        job.trash = { try FileManager.default.moveItem(at: $0, to: bin.appendingPathComponent($0.lastPathComponent)) }
+        return job
+    }
+
+    @Test(arguments: [JobKind.copy, .move]) func replaceSendsOldToTrash(kind: JobKind) throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        #expect(NameConflict.find([file], in: to) == [file])
+        #expect(job(kind, [file], .replace).run().outcome == .verified)
+        #expect(read(to, "a.txt") == "new" && read(bin, "a.txt") == "old" && names(to) == ["a.txt"])
+        #expect(names(from) == (kind == .move ? [] : ["a.txt"]))
+    }
+
+    @Test(arguments: [JobKind.copy, .move]) func renameKeepsBoth(kind: JobKind) throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        #expect(job(kind, [file], .rename("b.txt")).run().outcome == .verified)
+        #expect(read(to, "a.txt") == "old" && read(to, "b.txt") == "new" && names(bin).isEmpty)
+    }
+
+    @Test func failedCopyNeverReplaces() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        let job = job(.copy, [file], .replace)
+        job.beforeVerify = { try? Data("bad".utf8).write(to: URL(fileURLWithPath: $0[0])) }
+        job.duringRetry = { _, _ in throw CopyError("сбой") }
+        #expect(job.run().outcome != .verified)
+        #expect(read(to, "a.txt") == "old" && names(bin).isEmpty)
+    }
+
+    @Test func cancelledMovePutsOldBack() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        let job = job(.move, [file], .replace)
+        job.afterRename = { [weak job] _ in job?.cancel() }
+        #expect(job.run().outcome == .cancelled)
+        #expect(read(to, "a.txt") == "old" && read(from, "a.txt") == "new" && names(to) == ["a.txt"] && names(bin).isEmpty)
+    }
+
+    @Test func brokenTrashKeepsBoth() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        let job = job(.move, [file], .replace)
+        job.trash = { _ in throw CopyError("нет Корзины") }
+        #expect(job.run().outcome == .problems)
+        #expect(read(to, "a.txt") == "new" && names(to).count == 2 && names(to).compactMap { read(to, $0) }.sorted() == ["new", "old"])
+    }
+
+    /// Источник лежит внутри папки, которую просят заменить: заменять нельзя, иначе он уйдёт в Корзину вместе с ней.
+    @Test(arguments: [JobKind.copy, .move]) func parentOfSourceIsNotReplaced(kind: JobKind) throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let inner = to.appendingPathComponent("X/X")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        _ = try write("data", inner.appendingPathComponent("f"))
+        _ = job(kind, [inner], .replace).run()
+        #expect(names(bin).isEmpty && names(to).contains("X") && names(to).count == 2)
+    }
+
+    @Test func sameNamesInOneJobAreBothKept() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let other = base.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let one = try write("1", from.appendingPathComponent("a.txt")), two = try write("2", other.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        #expect(job(.copy, [one, two], .replace).run().outcome == .verified)
+        #expect(names(to).compactMap { read(to, $0) }.sorted() == ["1", "2"] && read(bin, "a.txt") == "old")
+    }
+
+    @Test func copyBesideOriginalAsksNothing() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("x", to.appendingPathComponent("a.txt"))
+        #expect(NameConflict.find([file], in: to).isEmpty)
+        #expect(job(.copy, [file], .replace).run().outcome != .cancelled && read(to, "a.txt") == "x" && names(bin).isEmpty && names(to).count == 2)
+    }
+
+    @Test func nameCannotLeaveFolder() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        for bad in ["", " ", "a/b", "../x", "..", "a:b", "a.txt"] { #expect(NameConflict.problem(with: bad, in: to) != nil, "\(bad)") }
+        #expect(NameConflict.problem(with: "b.txt", in: to) == nil)
+        #expect(job(.copy, [file], .rename("../x.txt")).run().outcome == .verified)
+        #expect(names(base) == ["bin", "from", "to"] && read(to, "a.txt") == "old" && names(to).count == 2)
+    }
+
+    @Test func noTrashKeepsOldBeside() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt"))
+        _ = try write("old", to.appendingPathComponent("a.txt"))
+        let job = job(.move, [file], .replace)
+        job.hasTrash = { _ in false }
+        #expect(job.run().outcome == .verified)
+        #expect(read(to, "a.txt") == "new" && names(to).count == 2 && names(to).contains { read(to, $0) == "old" } && names(from).isEmpty)
+    }
+
+    /// Имя заняли, пока шло копирование: без ответа ничего не затирается.
+    @Test(arguments: [JobKind.copy, .move], [ConflictChoice.replace, .rename("b.txt"), .skip]) func lateConflictAsks(kind: JobKind, answer: ConflictChoice) throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt")), to = to
+        let job = job(kind, [file], nil)
+        job.beforeRename = { try? Data("old".utf8).write(to: to.appendingPathComponent("a.txt")) }
+        var asked = 0
+        job.onLateConflict = { _, _ in asked += 1; return answer }
+        let report = job.run()
+        #expect(asked == 1)
+        switch answer {
+        case .replace: #expect(report.outcome == .verified && read(to, "a.txt") == "new" && read(bin, "a.txt") == "old")
+        case .rename: #expect(report.outcome == .verified && read(to, "a.txt") == "old" && read(to, "b.txt") == "new")
+        case .skip: #expect(report.outcome == .cancelled && names(to) == ["a.txt"] && read(to, "a.txt") == "old" && read(from, "a.txt") == "new")
+        }
+    }
+
+    @Test func lateConflictCanCancel() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let file = try write("new", from.appendingPathComponent("a.txt")), to = to
+        let job = job(.move, [file], nil)
+        job.beforeRename = { try? Data("old".utf8).write(to: to.appendingPathComponent("a.txt")) }
+        job.onLateConflict = { _, _ in nil }
+        #expect(job.run().outcome == .cancelled && read(to, "a.txt") == "old" && read(from, "a.txt") == "new" && names(to) == ["a.txt"])
+    }
+
+    @Test func answerForAll() throws {
+        defer { try? FileManager.default.removeItem(at: base) }
+        let files = try ["a", "b", "c"].map { name in
+            _ = try write("old", to.appendingPathComponent(name))
+            return try write("new", from.appendingPathComponent(name))
+        }
+        var asked = 0
+        let skipped = NameConflict.resolve(files, in: to) { _, _ in asked += 1; return asked == 1 ? (.replace, false) : (.skip, true) }
+        #expect(asked == 2 && skipped == [files[0]: .replace, files[1]: .skip, files[2]: .skip])
+        let renamed = NameConflict.resolve(files, in: to) { file, _ in (.rename("z"), true) }
+        #expect(renamed?[files[0]] == .rename("z") && renamed?[files[2]] == .rename(NameConflict.freeName(for: files[2], in: to)))
+        #expect(NameConflict.resolve(files, in: to) { _, _ in nil } == nil)
+    }
+}
+
+@Suite struct IdleFadeTests {
+    @Test func fadesOnlyWhenNothingHappens() {
+        #expect(IdleFade.opacity(isBusy: false, isInside: false, isFresh: false, setting: 0.3) == 0.3)
+        #expect(IdleFade.opacity(isBusy: true, isInside: false, isFresh: false, setting: 0.3) == 1)
+        #expect(IdleFade.opacity(isBusy: false, isInside: true, isFresh: false, setting: 0.3) == 1)
+        #expect(IdleFade.opacity(isBusy: false, isInside: false, isFresh: true, setting: 0.3) == 1)
+    }
+}

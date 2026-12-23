@@ -14,14 +14,17 @@ final class StatusWindow: NSObject, NSWindowDelegate {
     private let queue: CopyQueue
     private let settings: AppSettings
     private var isInside = false
-    /// Копирование закончилось, и окно может стать прозрачным.
-    private var isResting = false
+    /// Окно только что открыли: пару секунд оно остаётся непрозрачным.
+    private var isFresh = false
+    private var shownOpacity = 1.0
     private var isMoving = false
     private var keys: Any?
+    private var opacity: Double
 
     init(queue: CopyQueue, settings: AppSettings, content: StatusView) {
         self.queue = queue
         self.settings = settings
+        opacity = settings.idleOpacity
         let size = Layout.size(rows: 1, scale: settings.windowSize.rawValue)
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -62,31 +65,52 @@ final class StatusWindow: NSObject, NSWindowDelegate {
         } else {
             window.orderFrontRegardless()
         }
-        rest(false)
+        isFresh = true
+        lookForCursor()
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(settle), object: nil)
+        perform(#selector(settle), with: nil, afterDelay: 2, inModes: [.common])
     }
 
     func applySettings() {
         window.level = settings.isOnTop ? .floating : .normal
         window.collectionBehavior = settings.isOnTop ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.moveToActiveSpace]
         resize()
+        // Ползунок двигают: сразу показываем, как будет выглядеть окно.
+        if opacity != settings.idleOpacity { isFresh = false }
+        opacity = settings.idleOpacity
         fade()
     }
 
     // MARK: Прозрачность
 
-    /// `true` после копирования: если курсор не над окном, оно станет прозрачным.
-    func rest(_ value: Bool) {
-        isResting = value
+    /// Копирование закончилось или прошло время после открытия.
+    @objc func settle() {
+        isFresh = false
+        lookForCursor()
+    }
+
+    /// Окно появилось, выросло или сдвинулось под стоящим курсором: macOS об этом не сообщает, поэтому смотрим сами.
+    private func lookForCursor() {
         isInside = window.frame.contains(NSEvent.mouseLocation)
         fade()
     }
 
-    @objc func mouseEntered(with event: NSEvent) { isInside = true; fade() }
-    @objc func mouseExited(with event: NSEvent) { isInside = false; fade() }
+    // Имена заданы явно: macOS ищет у владельца области именно mouseEntered: и mouseExited:.
+    @objc(mouseEntered:) func mouseEntered(with event: NSEvent) {
+        isInside = true
+        fade()
+    }
+
+    @objc(mouseExited:) func mouseExited(with event: NSEvent) {
+        isInside = false
+        fade()
+    }
 
     private func fade() {
-        let target = isResting && !isInside ? settings.idleOpacity : 1
-        guard abs(window.alphaValue - target) > 0.001 else { return }
+        let target = IdleFade.opacity(isBusy: queue.isBusy, isInside: isInside, isFresh: isFresh, setting: settings.idleOpacity)
+        // Сравниваем с тем, к чему окно идёт, а не с промежуточным значением посреди анимации.
+        guard target != shownOpacity else { return }
+        shownOpacity = target
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.2
             window.animator().alphaValue = target
@@ -119,6 +143,7 @@ final class StatusWindow: NSObject, NSWindowDelegate {
         isMoving = true
         window.setFrame(frame, display: true, animate: animate)
         isMoving = false
+        lookForCursor()
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -157,5 +182,6 @@ final class StatusWindow: NSObject, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         queue.isWatched = window.occlusionState.contains(.visible)
+        lookForCursor()
     }
 }

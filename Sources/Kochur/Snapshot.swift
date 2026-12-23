@@ -15,16 +15,23 @@ enum Snapshot {
         stamp.dateFormat = "yyyy-MM-dd 'в' HH.mm.ss"
         let name = String(report.source.name.prefix(80)).replacingOccurrences(of: ":", with: "-").replacingOccurrences(of: "/", with: "-")
         let file = "Проверка копии \(name) \(stamp.string(from: report.finished)).png"
-        for place in [FileManager.SearchPathDirectory.desktopDirectory, .picturesDirectory] {
-            guard let folder = FileManager.default.urls(for: place, in: .userDomainMask).first else { continue }
-            let url = folder.appendingPathComponent(file)
-            if (try? png.write(to: url, options: .atomic)) != nil {
-                NSSound(named: "Grab")?.play()
-                Finder.reveal([url.path])
-                return
-            }
-        }
-        fail("Не удалось сохранить картинку ни на рабочий стол, ни в «Изображения»")
+        NSApp.activate()
+        // О замене файла с тем же именем спрашивает само окно macOS.
+        let panel = NSSavePanel()
+        panel.title = "Скриншот"
+        panel.message = "Куда сохранить скриншот?"
+        panel.nameFieldStringValue = file
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        // Сначала рабочий стол, потом папка, выбранная в прошлый раз.
+        let last = UserDefaults.standard.string(forKey: "snapshotFolder").map { URL(fileURLWithPath: $0, isDirectory: true) }
+        panel.directoryURL = last ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try png.write(to: url, options: .atomic)
+            UserDefaults.standard.set(url.deletingLastPathComponent().path, forKey: "snapshotFolder")
+            Finder.reveal([url.path])
+        } catch { fail("Не удалось сохранить скриншот: \(error.localizedDescription)") }
     }
 
     static func png(_ report: JobReport) -> Data? {

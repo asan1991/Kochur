@@ -11,7 +11,17 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     public let kind: JobKind
     public let sources: [URL]
     public let destination: URL
+    /// Ответы, полученные до начала.
+    public let choices: [URL: ConflictChoice]
+    /// Имя заняли, пока шло копирование. Вызывается из рабочего потока и ждёт ответа; пустой ответ отменяет задание.
+    public var onLateConflict: ((URL, URL) -> ConflictChoice?)?
     public static let partialSuffix = ".копируется"
+    /// Папка, где прежний объект ждёт, пока проверится новый.
+    static let asideSuffix = ".заменяется"
+
+    /// Убирает прежний объект. В тестах подменяется, чтобы не трогать настоящую Корзину.
+    var hasTrash: (URL) -> Bool = NameConflict.hasTrash
+    var trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     /// Для тестов: вызывается после записи, до проверки.
     var beforeVerify: (([String]) -> Void)?
@@ -56,17 +66,33 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         var entries: [Entry] = []
         var partial = ""
         var final = ""
+        /// Имя, под которым объект появится в папке назначения.
+        var name: String
+        var isReplacing = false
+        /// Человек решил этот объект пропустить.
+        var isDeclined = false
+        /// Прежний объект с тем же именем, отложенный до конца проверки.
+        var aside = ""
         var isRenamed = false
         /// Файлы не прочитались до переименования, поэтому объект остаётся на прежнем месте.
         var isSkipped = false
         /// Хотя бы один файл объекта не скопировался или не сошёлся.
         var hasProblem = false
-        init(_ source: String) { self.source = source }
+        init(_ source: String) {
+            self.source = source
+            name = FileOps.name(source)
+        }
+        func apply(_ choice: ConflictChoice?) {
+            if case .rename(let new) = choice, NameConflict.isPossible(new) { name = new }
+            isReplacing = choice == .replace
+            isDeclined = choice == .skip
+        }
         var isFolder: Bool { entries.first?.kind == .folder }
         func path(_ entry: Entry, in base: String) -> String { entry.relative.isEmpty ? base : base + "/" + entry.relative }
     }
 
-    public init(kind: JobKind, sources: [URL], destination: URL) {
+    public init(kind: JobKind, sources: [URL], destination: URL, choices: [URL: ConflictChoice] = [:]) {
+        self.choices = choices
         self.kind = kind
         self.sources = sources
         self.destination = destination
@@ -128,16 +154,18 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
             try verifyAll()
             beforeRename?()
             try checkpoint()
+            try askLateConflicts()
             try renameWhatStaysOnDisk()
             try hashAfterRename()
             try checkpoint()
             update { $0.phase = .finishing }
             fill(&sourceProperties, hash: \.sourceHash)
             try publish()
+            settleAsides()
             let isClean = problems.isEmpty
             if isClean && kind == .move { deleteSources() }
             copyProperties = copyInfo()
-            outcome = roots.allSatisfy { $0.final.isEmpty } ? .failed : !problems.isEmpty ? .problems : .verified
+            outcome = roots.allSatisfy(\.isDeclined) ? .cancelled : roots.allSatisfy { $0.final.isEmpty } ? .failed : !problems.isEmpty ? .problems : .verified
         } catch is Cancelled {
             removePartials()
             outcome = undoRenames() ? .cancelled : .problems
@@ -190,6 +218,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
             let parent = try FileOps.real(url.standardizedFileURL.deletingLastPathComponent().path)
             let path = (parent as NSString).appendingPathComponent(url.standardizedFileURL.lastPathComponent)
             let root = Root(path)
+            root.apply(choices[url])
             try track(root, index) { try list(root, "", try FileOps.safeInfo(path)) }
             if root.isFolder && (target == path || target.hasPrefix(path + "/")) {
                 throw CopyError("Нельзя поместить папку «\(url.lastPathComponent)» в неё саму")
@@ -299,7 +328,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     /// Суммы «после». Файлы здесь никогда не удаляются, даже если сумма не совпала.
     private func hashAfterRename() throws {
-        for (index, root) in roots.enumerated() where root.isRenamed && !root.isSkipped {
+        for (index, root) in roots.enumerated() where root.isRenamed && !root.isSkipped && !root.isDeclined {
             try track(root, index) {
                 for entry in root.entries where entry.kind == .file {
                     try checkpoint()
@@ -315,25 +344,115 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         }
     }
 
+    // MARK: Замена объекта с тем же именем
+
+    private func isBlocked(_ root: Root) -> Bool {
+        let path = folder + "/" + root.name
+        // Копия рядом с оригиналом просто получает номер.
+        return !root.isReplacing && path != root.source && FileOps.exists(path)
+    }
+
+    /// Перед самым появлением копий: если имя за это время заняли, спрашивает ещё раз.
+    private func askLateConflicts() throws {
+        guard let onLateConflict else { return }
+        for root in roots where !root.isSkipped && !root.isDeclined {
+            while isBlocked(root) {
+                try checkpoint()
+                guard let choice = onLateConflict(URL(fileURLWithPath: root.source), URL(fileURLWithPath: folder + "/" + root.name)) else { throw Cancelled() }
+                root.apply(choice)
+                if root.isDeclined { break }
+            }
+        }
+        for root in roots where root.isDeclined && !root.partial.isEmpty {
+            try? FileManager.default.removeItem(atPath: root.partial)
+        }
+    }
+
+    /// Освобождает имя для нового объекта: прежний откладывается рядом, в папку «Имя.заменяется».
+    private func setAside(_ root: Root) throws {
+        let path = folder + "/" + root.name
+        guard root.isReplacing, root.aside.isEmpty, let old = try? FileOps.safeInfo(path) else { return }
+        // Прежним может оказаться сам источник, папка, в которой он лежит, или то, что положило это же задание.
+        let isSame = { (other: String) in
+            guard let info = try? FileOps.info(other) else { return false }
+            return info.st_dev == old.st_dev && info.st_ino == old.st_ino
+        }
+        if roots.contains(where: { !$0.final.isEmpty && isSame($0.final) }) { return }
+        for other in roots {
+            var place = other.source
+            while place != "/" && !place.isEmpty {
+                if isSame(place) { return note("\(root.name): прежний объект не заменён, в нём лежит источник") }
+                place = (place as NSString).deletingLastPathComponent
+            }
+        }
+        let box = FileOps.freePath(in: folder, name: String(root.name.prefix(100)) + Self.asideSuffix, isFolder: true)
+        try FileOps.makeFolder(box)
+        do {
+            guard try FileOps.renameExclusive(path, box + "/" + root.name) else { throw CopyError("не удалось заменить «\(root.name)»") }
+        } catch {
+            FileOps.remove(box, isFolder: true)
+            throw error
+        }
+        root.aside = box + "/" + root.name
+    }
+
+    private func putBack(_ root: Root) {
+        guard !root.aside.isEmpty else { return }
+        while true {
+            let path = FileOps.freePath(in: folder, name: root.name, isFolder: FileOps.isFolder(root.aside))
+            guard let isMoved = try? FileOps.renameExclusive(root.aside, path) else {
+                return note("\(root.name): прежний объект лежит в «\(root.aside)»")
+            }
+            if isMoved { break }
+        }
+        FileOps.remove((root.aside as NSString).deletingLastPathComponent, isFolder: true)
+        root.aside = ""
+    }
+
+    /// Новые объекты проверены и стоят на месте: прежние уходят в Корзину. Если не вышло, прежний остаётся рядом под другим именем.
+    private func settleAsides() {
+        for root in roots where !root.aside.isEmpty {
+            if !root.hasProblem && !root.final.isEmpty {
+                // Нет Корзины: прежний объект остаётся рядом, об этом человека предупредил вопрос.
+                if !hasTrash(URL(fileURLWithPath: folder)) {
+                    putBack(root)
+                    continue
+                }
+                do {
+                    try trash(URL(fileURLWithPath: root.aside))
+                    FileOps.remove((root.aside as NSString).deletingLastPathComponent, isFolder: true)
+                    root.aside = ""
+                    continue
+                } catch { note("\(root.name): прежний объект не удалось убрать в Корзину, он оставлен рядом") }
+            } else {
+                note("\(root.name): прежний объект оставлен рядом, новый скопировался с ошибками")
+            }
+            putBack(root)
+        }
+    }
+
     /// Отмена или сбой: возвращает переименованное на прежнее место. Возвращает false, если вернуть удалось не всё.
     private func undoRenames() -> Bool {
         var isUndone = true
         for root in roots where root.isRenamed && !root.final.isEmpty {
             if (try? FileOps.renameExclusive(root.final, root.source)) == true {
                 root.final = ""
+                putBack(root)
             } else {
                 note("\(FileOps.name(root.source)): не удалось вернуть на прежнее место, лежит в «\(root.final)»")
                 isUndone = false
             }
         }
+        for root in roots where !root.aside.isEmpty && root.final.isEmpty { putBack(root) }
         return isUndone
     }
 
     /// Перемещение внутри одного диска – это смена адреса файла, сами данные остаются на месте.
     private func renameWhatStaysOnDisk() throws {
-        for root in roots where root.isRenamed && !root.isSkipped {
+        for root in roots where root.isRenamed && !root.isSkipped && !root.isDeclined {
+            try setAside(root)
             while true {
-                let path = FileOps.freePath(in: folder, name: FileOps.name(root.source), isFolder: root.isFolder)
+                let path = FileOps.freePath(in: folder, name: root.name, isFolder: root.isFolder)
                 if try FileOps.renameExclusive(root.source, path) {
                     root.final = path
                     break
@@ -490,7 +609,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     // MARK: 4. Завершение
 
     private func publish() throws {
-        for root in roots where !root.isRenamed {
+        for root in roots where !root.isRenamed && !root.isDeclined {
             guard FileOps.exists(root.partial) else { continue }
             // Свойства папок – с конца, когда внутри уже ничего не меняется.
             for entry in root.entries.reversed() where entry.kind == .folder && entry.isCopied {
@@ -498,8 +617,10 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
                 copyAttributes(root.path(entry, in: root.source), target)
                 FileOps.applyModeAndDates(entry.info, to: target)
             }
+            // Копию с ошибками на место прежнего не ставим.
+            if !root.hasProblem { try setAside(root) }
             while true {
-                let path = FileOps.freePath(in: folder, name: FileOps.name(root.source), isFolder: root.isFolder)
+                let path = FileOps.freePath(in: folder, name: root.name, isFolder: root.isFolder)
                 if try FileOps.renameExclusive(root.partial, path) {
                     root.final = path
                     break
@@ -510,7 +631,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     /// Удаляет исходники. Сюда попадаем, только если совпали хэши всех файлов.
     private func deleteSources() {
-        for root in roots where !root.isRenamed {
+        for root in roots where !root.isRenamed && !root.isDeclined {
             for entry in root.entries where entry.kind != .folder {
                 let path = root.path(entry, in: root.source)
                 guard entry.isCopied, entry.kind == .link || (entry.copyHash != nil && entry.copyHash == entry.sourceHash),
@@ -558,7 +679,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     }
 
     private func copyInfo() -> ItemProperties {
-        var result = properties(paths: roots.map(\.final))
+        var result = properties(paths: roots.map(\.final).filter { !$0.isEmpty })
         fill(&result, hash: \.copyHash)
         return result
     }

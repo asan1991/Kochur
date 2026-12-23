@@ -58,6 +58,8 @@ enum FileOps {
         (try? at(path) { unlinkat($0, $1, isFolder ? AT_REMOVEDIR : 0) == 0 }) ?? false
     }
 
+    static func isFolder(_ path: String) -> Bool { (try? info(path)).map { $0.st_mode & S_IFMT == S_IFDIR } ?? false }
+
     static func exists(_ path: String) -> Bool {
         var result = stat()
         return lstat(path, &result) == 0

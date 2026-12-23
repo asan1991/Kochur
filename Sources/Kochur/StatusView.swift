@@ -156,7 +156,12 @@ private struct ActiveJob: View {
                     .foregroundStyle(tint).fixedSize()
             }
             .padding(.bottom, -6 * scale)
-            SpeedGraph(samples: queue.samples, fraction: queue.fraction, tint: tint).frame(maxHeight: .infinity)
+            let speedScale = SpeedScale(peak: queue.samples.map(\.speed).max() ?? 0)
+            HStack(spacing: 5 * scale) {
+                SpeedAxis(speedScale: speedScale)
+                SpeedGraph(samples: queue.samples, fraction: queue.fraction, tint: tint, top: speedScale.top)
+            }
+            .frame(maxHeight: .infinity)
             HStack(alignment: .top, spacing: 8 * scale) {
                 if isVerifying {
                     Figure(label: "Всего", value: "\(progress.filesTotal)")
@@ -339,11 +344,34 @@ private struct Figure: View {
     }
 }
 
+/// Шкала слева от графика: подписи стоят ровно у линий сетки, сверху единица.
+private struct SpeedAxis: View {
+    let speedScale: SpeedScale
+    @Environment(\.scale) private var scale
+
+    var body: some View {
+        GeometryReader { area in
+            let half = 6 * scale
+            ForEach(Array((speedScale.labels + [speedScale.unit]).enumerated()), id: \.offset) { line, text in
+                let y = area.size.height * (1 - CGFloat(line) / 4)
+                Text(text).font(.system(size: 9.5 * scale)).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                    .frame(width: area.size.width, alignment: .trailing)
+                    .position(x: area.size.width / 2, y: min(max(y, half), area.size.height - half))
+            }
+        }
+        .frame(width: 28 * scale)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Шкала скорости, \(speedScale.unit)")
+    }
+}
+
 /// График как в Windows: по ширине – сколько пройдено, по высоте – скорость, пунктир – скорость сейчас.
 struct SpeedGraph: View {
     let samples: [SpeedSample]
     let fraction: Double
     let tint: Color
+    /// Скорость у верхнего края.
+    let top: Double
 
     var body: some View {
         Canvas { context, size in
@@ -361,7 +389,6 @@ struct SpeedGraph: View {
             context.stroke(grid, with: .color(.primary.opacity(0.09)))
 
             guard let first = samples.first, let last = samples.last else { return }
-            let top = max(1, samples.map(\.speed).max() ?? 1) * 1.25
             let point = { (sample: SpeedSample) in
                 CGPoint(x: size.width * sample.fraction, y: size.height * (1 - sample.speed / top))
             }

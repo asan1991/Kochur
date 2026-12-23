@@ -36,6 +36,8 @@ public final class CopyQueue {
 
     @ObservationIgnored public var onStart: () -> Void = {}
     @ObservationIgnored public var onFinish: (JobReport) -> Void = { _ in }
+    /// Имя заняли, пока шло копирование. Вызывается из рабочего потока.
+    @ObservationIgnored public var onLateConflict: ((JobKind, URL, URL) -> ConflictChoice?)?
     /// Очередь опустела.
     @ObservationIgnored public var onIdle: () -> Void = {}
     /// Пока окна не видно, числа и график не обновляются: незачем тратить процессор.
@@ -67,9 +69,11 @@ public final class CopyQueue {
         }
     }
 
-    public func add(_ kind: JobKind, _ files: [URL], to folder: URL) {
+    public func add(_ kind: JobKind, _ files: [URL], to folder: URL, choices: [URL: ConflictChoice] = [:]) {
         if current == nil { finished = [] }
-        waiting.append(CopyJob(kind: kind, sources: files, destination: folder))
+        let job = CopyJob(kind: kind, sources: files, destination: folder, choices: choices)
+        job.onLateConflict = onLateConflict.map { ask in { source, taken in ask(kind, source, taken) } }
+        waiting.append(job)
         if current == nil { startNext() } else { onStart() }
         updateRows()
     }

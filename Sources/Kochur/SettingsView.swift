@@ -56,6 +56,14 @@ struct SettingsView: View {
                 }
                 if !updates.status.isEmpty { Text(updates.status).font(.callout).foregroundStyle(.secondary) }
             }
+            Section {
+                Button("Made by asan_djantaliev") {
+                    NSWorkspace.shared.open(URL(string: "https://github.com/asan1991?tab=repositories")!)
+                }
+                .buttonStyle(.link)
+                .frame(maxWidth: .infinity)
+                .help("Открыть страницу на GitHub")
+            }
         }
         .formStyle(.grouped)
         .frame(width: 460, height: 720)
