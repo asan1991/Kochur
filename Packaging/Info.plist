@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ru</string>
+	<key>CFBundleLocalizations</key>
+	<array><string>ru</string></array>
+	<key>CFBundleDisplayName</key>
+	<string>Kochur</string>
+	<key>CFBundleName</key>
+	<string>Kochur</string>
+	<key>CFBundleExecutable</key>
+	<string>Kochur</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.asan1991.kochur</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>KochurUpdateKey</key>
+	<string>UPDATE_KEY</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSUserNotificationAlertStyle</key>
+	<string>alert</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Kochur спрашивает у Finder, в какую папку вы вставляете файлы.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Чтобы копировать файлы с рабочего стола и на него и сохранять туда скриншоты.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Чтобы копировать файлы из «Документов» и в них.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Чтобы копировать файлы из «Загрузок» и в них.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Чтобы копировать файлы с карт памяти и внешних дисков.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Чтобы копировать файлы на сетевые диски и с них.</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Файлы и папки</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array><string>public.item</string><string>public.folder</string></array>
+		</dict>
+	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict><key>default</key><string>Скопировать с проверкой в…</string></dict>
+			<key>NSMessage</key>
+			<string>copyFiles</string>
+			<key>NSPortName</key>
+			<string>Kochur</string>
+			<key>NSSendFileTypes</key>
+			<array><string>public.item</string></array>
+			<key>NSRequiredContext</key>
+			<dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict><key>default</key><string>Переместить с проверкой в…</string></dict>
+			<key>NSMessage</key>
+			<string>moveFiles</string>
+			<key>NSPortName</key>
+			<string>Kochur</string>
+			<key>NSSendFileTypes</key>
+			<array><string>public.item</string></array>
+			<key>NSRequiredContext</key>
+			<dict><key>NSApplicationIdentifier</key><string>com.apple.finder</string></dict>
+		</dict>
+	</array>
+</dict>
+</plist>
