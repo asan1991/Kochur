@@ -25,9 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, settings.notifies else { return }
             notifier.show(report, sound: settings.playsSound)
         }
-        queue.onLateConflict = { kind, source, taken in
+        queue.onConflict = { conflict in
             // Рабочий поток ждёт ответа, окно при этом живёт.
-            DispatchQueue.main.sync { MainActor.assumeIsolated { ConflictQuestion.ask(kind, source, taken.deletingLastPathComponent(), left: 1, name: taken.lastPathComponent)?.0 } }
+            DispatchQueue.main.sync { MainActor.assumeIsolated { ConflictQuestion.ask(conflict) } }
         }
         queue.onIdle = { [weak self] in
             self?.status?.settle()
@@ -101,13 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Ставит задание в очередь. Если имя в папке уже занято, сначала спрашивает, что делать.
-    private func add(_ kind: JobKind, _ files: [URL], to folder: URL) {
-        let taken = NameConflict.find(files, in: folder)
-        guard let choices = NameConflict.resolve(taken, in: folder, ask: { ConflictQuestion.ask(kind, $0, folder, left: $1) }) else { return }
-        let chosen = files.filter { choices[$0] != .skip }
-        if !chosen.isEmpty { queue.add(kind, chosen, to: folder, choices: choices) }
-    }
+    /// Ставит задание в очередь. Занятые имена задание сверит само и спросит, только если содержимое разное.
+    private func add(_ kind: JobKind, _ files: [URL], to folder: URL) { queue.add(kind, files, to: folder) }
 
     private func explain(_ error: Finder.Failure) {
         NSApp.activate()
@@ -170,8 +165,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.center()
             settingsWindow = window
         }
-        // Главное окно всегда сверху, поэтому настройки поднимаем на тот же уровень.
-        settingsWindow?.level = settings.isOnTop ? .floating : .normal
         NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
     }

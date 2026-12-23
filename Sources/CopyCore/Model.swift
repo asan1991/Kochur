@@ -5,7 +5,7 @@ public enum JobKind: String, Codable, Sendable {
 }
 
 public enum JobPhase: String, Sendable {
-    case waiting, scanning, copying, verifying, finishing, done
+    case waiting, scanning, comparing, copying, verifying, finishing, done
 }
 
 /// Что сейчас происходит с заданием. Окно читает это несколько раз в секунду.
@@ -22,6 +22,8 @@ public struct JobProgress: Sendable {
     public var currentSource = 0
     /// Номера объектов, которые уже сверены без ошибок.
     public var verifiedSources: Set<Int> = []
+    /// Номера объектов, которые уже лежали в папке назначения и совпали.
+    public var sameSources: Set<Int> = []
 
     public init() {}
 
@@ -66,6 +68,12 @@ public struct JobReport: Codable, Sendable {
     public var problems: [String]
     public var finished: Date
     public var seconds: Double
+    /// Что стоит знать, хотя это не ошибка. Пусто в отчётах прежних версий.
+    public var notices: [String]?
+    /// Все объекты задания уже лежали на месте и совпали.
+    public var isAllSame: Bool?
+    /// Где оказался каждый объект из задания, по порядку. Пусто, если он не скопирован.
+    public var results: [String]?
 }
 
 public struct CopyError: Error, LocalizedError {

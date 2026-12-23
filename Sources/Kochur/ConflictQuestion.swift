@@ -1,67 +1,104 @@
 import AppKit
 import CopyCore
 
-/// Вопрос, когда в папке уже есть такое имя: заменить, переименовать или пропустить.
+/// Вопрос, когда в папке уже есть другой объект с таким именем. Enter всегда выбирает безопасный ответ, Esc отменяет.
 @MainActor
 final class ConflictQuestion: NSObject, NSTextFieldDelegate {
+    private enum Answer { case merge, rename, replace, skip, cancel }
+
     let alert = NSAlert()
     private let folder: URL
+    private var answers: [Answer] = []
     private let field = NSTextField(string: "")
     private let hint = NSTextField(labelWithString: "")
+    private let rule = NSPopUpButton()
 
-    /// Пустой ответ – отмена. `left` – сколько совпадений осталось вместе с этим.
-    static func ask(_ kind: JobKind, _ file: URL, _ folder: URL, left: Int, name: String? = nil) -> (ConflictChoice, Bool)? {
+    /// Пустой ответ – отмена.
+    static func ask(_ conflict: Conflict) -> ConflictAnswer? {
         NSApp.activate()
-        let question = ConflictQuestion(kind, file, folder, left: left, name: name ?? file.lastPathComponent)
-        let isForAll = { question.alert.suppressionButton?.state == .on }
-        switch question.alert.runModal() {
-        case .alertFirstButtonReturn: return (.rename(question.field.stringValue), isForAll())
-        case .alertSecondButtonReturn: return (.replace, isForAll())
-        case .alertThirdButtonReturn: return (.skip, isForAll())
-        default: return nil
+        let question = ConflictQuestion(conflict)
+        let index = question.alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let isForAll = question.alert.suppressionButton?.state == .on
+        switch question.answers.indices.contains(index) ? question.answers[index] : .cancel {
+        case .merge: return ConflictAnswer(.merge(DifferentFiles.allCases[max(0, question.rule.indexOfSelectedItem)]), isForAll: isForAll)
+        case .rename: return ConflictAnswer(.rename(question.field.stringValue), isForAll: isForAll)
+        case .replace: return ConflictAnswer(.replace, isForAll: isForAll)
+        case .skip: return ConflictAnswer(.skip, isForAll: isForAll)
+        case .cancel: return nil
         }
     }
 
-    init(_ kind: JobKind, _ file: URL, _ folder: URL, left: Int, name: String) {
-        self.folder = folder
+    init(_ conflict: Conflict) {
+        folder = conflict.existing.deletingLastPathComponent()
         super.init()
-        let old = folder.appendingPathComponent(name)
-        let isFolder = Self.isFolder(old)
-        let word = kind == .move ? "Переместить" : "Копировать"
+        let name = conflict.existing.lastPathComponent, isFolder = conflict.kind != .file, canMerge = conflict.kind == .folder
+        let hasTrash = NameConflict.hasTrash(folder)
         alert.messageText = "«\(name)» уже есть в папке «\(FileManager.default.displayName(atPath: folder.path))»"
-        alert.informativeText = """
-            Новый: \(Self.about(file))
-            Прежний: \(Self.about(old))
-
-            Если выбрать «\(word) с заменой», \(isFolder ? "прежняя папка заменится целиком. Она" : "прежний файл") \(NameConflict.hasTrash(folder)
-                ? "уйдёт в Корзину, когда новое будет проверено." : "останется рядом под другим именем: на этом диске нет Корзины.")
-            """
-        alert.addButton(withTitle: "Переименовать")
-        alert.addButton(withTitle: "\(word) с заменой")
-        alert.addButton(withTitle: "Пропустить")
-        alert.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
-        if left > 1 {
-            alert.showsSuppressionButton = true
-            alert.suppressionButton?.title = "Для всех (ещё \(left - 1))"
+        var lines: [String] = []
+        if let found = conflict.difference {
+            lines = [
+                "Содержимое сверено по хэш-суммам. Файлов:",
+                "совпадает \(found.same), не хватает \(found.missing), отличается \(found.different), есть только в папке назначения \(found.extra).",
+            ]
+        } else {
+            lines = ["Новый: \(Self.about(conflict.source))", "Прежний: \(Self.about(conflict.existing))"]
+            if conflict.kind == .file && !conflict.isLate { lines.append("Содержимое у них разное.") }
         }
-        field.stringValue = NameConflict.freeName(for: file.deletingLastPathComponent().appendingPathComponent(name), in: folder)
+        if canMerge { lines += ["", "«Объединить» добавит недостающее. То, что есть только в папке назначения, не изменится."] }
+        lines += ["", "«Заменить» \(isFolder ? "поставит новую папку вместо прежней целиком. Прежняя" : "поставит новый файл вместо прежнего. Прежний") "
+            + (hasTrash ? "уйдёт в Корзину, когда новое будет проверено." : "останется рядом под другим именем: на этом диске нет Корзины.")]
+        alert.informativeText = lines.joined(separator: "\n")
+
+        if canMerge { add("Объединить", .merge) }
+        add("Переименовать", .rename)
+        add("Заменить", .replace)
+        add("Пропустить", .skip)
+        add("Отмена", .cancel).keyEquivalent = "\u{1b}"
+        if conflict.left > 1 {
+            alert.showsSuppressionButton = true
+            alert.suppressionButton?.title = isFolder ? "Для всех папок (ещё \(conflict.left - 1))" : "Для всех файлов (ещё \(conflict.left - 1))"
+        }
+
+        let width: CGFloat = 250
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: canMerge ? 92 : 42))
+        field.stringValue = NameConflict.freeName(for: conflict.source.deletingLastPathComponent().appendingPathComponent(name), in: folder)
         field.delegate = self
-        field.frame = NSRect(x: 0, y: 18, width: 230, height: 24)
+        field.frame = NSRect(x: 0, y: 18, width: width, height: 24)
         field.setAccessibilityLabel("Новое имя")
-        hint.frame = NSRect(x: 0, y: 0, width: 230, height: 15)
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-        hint.stringValue = "Имя, если переименовать"
-        let box = NSView(frame: NSRect(x: 0, y: 0, width: 230, height: 42))
+        hint.frame = NSRect(x: 0, y: 0, width: width, height: 15)
+        Self.small(hint, "Имя, если переименовать")
         box.addSubview(field)
         box.addSubview(hint)
+        if canMerge {
+            rule.addItems(withTitles: ["Сохранить оба", "Оставить прежние", hasTrash ? "Заменить, прежние в Корзину" : "Заменить, прежние рядом"])
+            rule.frame = NSRect(x: -2, y: 68, width: width + 4, height: 25)
+            rule.setAccessibilityLabel("Отличающиеся файлы при объединении")
+            let label = NSTextField(labelWithString: "")
+            label.frame = NSRect(x: 0, y: 51, width: width, height: 15)
+            Self.small(label, "Отличающиеся файлы, если объединить")
+            box.addSubview(rule)
+            box.addSubview(label)
+        } else {
+            alert.window.initialFirstResponder = field
+        }
         alert.accessoryView = box
-        alert.window.initialFirstResponder = field
+    }
+
+    @discardableResult
+    private func add(_ title: String, _ answer: Answer) -> NSButton {
+        answers.append(answer)
+        return alert.addButton(withTitle: title)
+    }
+
+    private static func small(_ label: NSTextField, _ text: String) {
+        label.font = .systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        label.stringValue = text
     }
 
     func controlTextDidChange(_ notification: Notification) {
         let problem = NameConflict.problem(with: field.stringValue, in: folder)
-        alert.buttons[0].isEnabled = problem == nil
+        if let index = answers.firstIndex(where: { $0 == .rename }) { alert.buttons[index].isEnabled = problem == nil }
         hint.stringValue = problem ?? "Имя, если переименовать"
         hint.textColor = problem == nil ? .secondaryLabelColor : .systemRed
     }
@@ -70,7 +107,6 @@ final class ConflictQuestion: NSObject, NSTextFieldDelegate {
 
     private static func about(_ url: URL) -> String {
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-        return "\(isFolder(url) ? "папка" : Format.bytes(Int64(values?.fileSize ?? 0))), изменён \(SnapshotView.date(values?.contentModificationDate))"
-            .replacingOccurrences(of: "папка, изменён", with: "папка, изменена")
+        return "\(isFolder(url) ? "папка, изменена" : Format.bytes(Int64(values?.fileSize ?? 0)) + ", изменён") \(SnapshotView.date(values?.contentModificationDate))"
     }
 }

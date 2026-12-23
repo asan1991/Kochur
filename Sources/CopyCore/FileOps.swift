@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 /// Работа с файлами напрямую через системные вызовы: так видно каждую ошибку и можно читать мимо кэша.
 ///
@@ -44,12 +45,32 @@ enum FileOps {
         try at(path) { guard mkdirat($0, $1, 0o700) == 0 else { throw CopyError.posix(errno, "Не удалось создать папку") } }
     }
 
-    static func copyLink(from source: String, to target: String) throws {
-        let link = try at(source) { folder, name in
+    /// Один и тот же объект на диске, каким бы путём к нему ни пришли.
+    static func isSame(_ a: String, _ b: String) -> Bool {
+        guard let a = try? info(a), let b = try? info(b) else { return false }
+        return a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    /// Лежит ли `path` внутри `folder` или совпадает с ней.
+    static func isInside(_ path: String, _ folder: String) -> Bool {
+        var place = path
+        while true {
+            if isSame(place, folder) { return true }
+            if place == "/" || place.isEmpty { return false }
+            place = (place as NSString).deletingLastPathComponent
+        }
+    }
+
+    static func linkTarget(_ path: String) throws -> [CChar] {
+        try at(path) { folder, name in
             var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
             guard readlinkat(folder, name, &buffer, Int(PATH_MAX)) >= 0 else { throw CopyError.posix(errno, "Не удалось прочитать ссылку") }
             return buffer
         }
+    }
+
+    static func copyLink(from source: String, to target: String) throws {
+        let link = try linkTarget(source)
         try at(target) { guard symlinkat(link, $0, $1) == 0 else { throw CopyError.posix(errno, "Не удалось создать ссылку") } }
     }
 
@@ -311,7 +332,9 @@ enum FileOps {
         let base = folder as NSString
         let full = base.appendingPathComponent(name)
         if !exists(full) { return full }
-        let ext = isFolder ? "" : (name as NSString).pathExtension
+        // У программ и других пакетов номер ставится перед расширением: «Программа 2.app».
+        var ext = (name as NSString).pathExtension
+        if isFolder && UTType(filenameExtension: ext, conformingTo: .directory)?.conforms(to: .package) != true { ext = "" }
         let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
         var number = 2
         while true {

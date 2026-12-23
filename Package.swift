@@ -15,7 +15,9 @@ let package = Package(
         .executableTarget(name: "Kochur", dependencies: ["CopyCore", "UpdateKit"]),
         // Помощник в песочнице: единственный, кто выходит в интернет. Файлов пользователя не видит.
         .executableTarget(name: "KochurNet", dependencies: ["FetchKit", "UpdateKit"]),
-        .testTarget(name: "CopyCoreTests", dependencies: ["CopyCore"]),
+        // Только для тестов: копирование в отдельном процессе, который можно оборвать.
+        .executableTarget(name: "CopyProbe", dependencies: ["CopyCore"], path: "Tests/CopyProbe"),
+        .testTarget(name: "CopyCoreTests", dependencies: ["CopyCore", "CopyProbe"]),
         .testTarget(name: "UpdateKitTests", dependencies: ["FetchKit", "UpdateKit"]),
     ],
     swiftLanguageModes: [.v5]

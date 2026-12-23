@@ -7,7 +7,7 @@ version=${VERSION_OVERRIDE:-$(<VERSION)}
 out=${OUT:-dist}
 flags=(-c release -Xswiftc -Osize -Xlinker -dead_strip ${=EXTRA_FLAGS:-})
 [[ -n ${SCRATCH:-} ]] && flags+=(--scratch-path "$SCRATCH")
-swift build $flags
+for product in Kochur KochurNet; do swift build $flags --product $product; done
 bin=$(swift build $flags --show-bin-path)
 app="$out/Kochur.app"; net="$app/Contents/XPCServices/io.github.asan1991.kochur.net.xpc"
 rm -rf "$app"

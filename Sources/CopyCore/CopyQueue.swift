@@ -18,6 +18,10 @@ public struct QueueRow: Identifiable, Equatable, Sendable {
     public let to: String
     public let kind: JobKind
     public let state: State
+    /// Где лежит готовый объект. Пусто, пока он не скопирован.
+    public let result: String?
+    /// Короткое пояснение вместо путей: «уже есть, совпадает».
+    public let isSame: Bool
 }
 
 /// Очередь: задания выполняются по одному, в том порядке, в каком пришли.
@@ -36,8 +40,8 @@ public final class CopyQueue {
 
     @ObservationIgnored public var onStart: () -> Void = {}
     @ObservationIgnored public var onFinish: (JobReport) -> Void = { _ in }
-    /// Имя заняли, пока шло копирование. Вызывается из рабочего потока.
-    @ObservationIgnored public var onLateConflict: ((JobKind, URL, URL) -> ConflictChoice?)?
+    /// В папке уже есть другой объект с таким именем. Вызывается из рабочего потока и ждёт ответа.
+    @ObservationIgnored public var onConflict: ((Conflict) -> ConflictAnswer?)?
     /// Очередь опустела.
     @ObservationIgnored public var onIdle: () -> Void = {}
     /// Пока окна не видно, числа и график не обновляются: незачем тратить процессор.
@@ -55,7 +59,7 @@ public final class CopyQueue {
     public var isBusy: Bool { current != nil }
 
     public var fraction: Double {
-        let (done, total) = progress.phase == .verifying
+        let (done, total) = progress.phase == .verifying || progress.phase == .comparing
             ? (progress.verifyDone, progress.verifyTotal) : (progress.bytesDone, progress.bytesTotal)
         return total > 0 ? min(1, max(0, Double(done) / Double(total))) : 0
     }
@@ -64,7 +68,7 @@ public final class CopyQueue {
         guard speed > 0, !isPaused else { return nil }
         switch progress.phase {
         case .copying: return Double(progress.bytesLeft) / speed
-        case .verifying: return Double(progress.verifyTotal - progress.verifyDone) / speed
+        case .verifying, .comparing: return Double(progress.verifyTotal - progress.verifyDone) / speed
         default: return nil
         }
     }
@@ -72,7 +76,7 @@ public final class CopyQueue {
     public func add(_ kind: JobKind, _ files: [URL], to folder: URL, choices: [URL: ConflictChoice] = [:]) {
         if current == nil { finished = [] }
         let job = CopyJob(kind: kind, sources: files, destination: folder, choices: choices)
-        job.onLateConflict = onLateConflict.map { ask in { source, taken in ask(kind, source, taken) } }
+        job.onConflict = onConflict
         waiting.append(job)
         if current == nil { startNext() } else { onStart() }
         updateRows()
@@ -148,7 +152,7 @@ public final class CopyQueue {
             let isGood = report.outcome == .verified || report.outcome == .renamed
             let verified = current.progress.verifiedSources
             // После общего сбоя недокопированное удалено, поэтому галочек нет ни у чего.
-            finished += rows(of: current) { index in
+            finished += rows(of: current, report.results ?? []) { index in
                 isGood || (report.outcome == .problems && verified.contains(index)) ? .done : .failed
             }
         }
@@ -158,16 +162,21 @@ public final class CopyQueue {
         if report.outcome != .cancelled {
             lastReport = report
             onFinish(report)
+        } else if report.notices?.isEmpty == false {
+            // Слияние отменили на полпути: что успело добавиться, человек должен увидеть.
+            lastReport = report
         }
         startNext()
     }
 
-    private func rows(of job: CopyJob, _ state: (Int) -> QueueRow.State) -> [QueueRow] {
-        job.sources.enumerated().map { index, url in
+    private func rows(of job: CopyJob, _ results: [String] = [], _ state: (Int) -> QueueRow.State) -> [QueueRow] {
+        let same = job.progress.sameSources
+        return job.sources.enumerated().map { index, url in
             QueueRow(
                 id: "\(job.id)-\(index)", jobID: job.id, path: url.path, name: url.lastPathComponent,
                 from: Self.short(url.deletingLastPathComponent().path), to: Self.short(job.destination.path),
-                kind: job.kind, state: state(index))
+                kind: job.kind, state: state(index),
+                result: results.indices.contains(index) && !results[index].isEmpty ? results[index] : nil, isSame: same.contains(index))
         }
     }
 
@@ -185,7 +194,7 @@ public final class CopyQueue {
     }
 
     private func bytesNow(_ progress: JobProgress) -> Int64 {
-        progress.phase == .verifying ? progress.verifyDone : progress.bytesDone
+        progress.phase == .verifying || progress.phase == .comparing ? progress.verifyDone : progress.bytesDone
     }
 
     private func tick() {
@@ -196,14 +205,14 @@ public final class CopyQueue {
         let now = Date(), bytes = bytesNow(progress)
         if progress.phase != lastPhase {
             // У проверки свой график: скорость чтения не похожа на скорость копирования.
-            if progress.phase == .copying || progress.phase == .verifying {
+            if [.comparing, .copying, .verifying].contains(progress.phase) {
                 samples = []
                 speed = 0
                 lastBytes = 0
             }
             lastPhase = progress.phase
         }
-        guard !isPaused, progress.phase == .copying || progress.phase == .verifying else { return }
+        guard !isPaused, [.comparing, .copying, .verifying].contains(progress.phase) else { return }
         let seconds = now.timeIntervalSince(lastTick)
         guard seconds > 0.05 else { return }
         let instant = Double(max(0, bytes - lastBytes)) / seconds

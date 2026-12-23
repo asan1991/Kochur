@@ -251,13 +251,14 @@ import Testing
         let job = job(kind, [file], nil)
         job.beforeRename = { try? Data("old".utf8).write(to: to.appendingPathComponent("a.txt")) }
         var asked = 0
-        job.onLateConflict = { _, _ in asked += 1; return answer }
+        job.onConflict = { asked += $0.isLate ? 1 : 100; return ConflictAnswer(answer) }
         let report = job.run()
         #expect(asked == 1)
         switch answer {
         case .replace: #expect(report.outcome == .verified && read(to, "a.txt") == "new" && read(bin, "a.txt") == "old")
         case .rename: #expect(report.outcome == .verified && read(to, "a.txt") == "old" && read(to, "b.txt") == "new")
         case .skip: #expect(report.outcome == .cancelled && names(to) == ["a.txt"] && read(to, "a.txt") == "old" && read(from, "a.txt") == "new")
+        case .merge: break
         }
     }
 
@@ -266,7 +267,7 @@ import Testing
         let file = try write("new", from.appendingPathComponent("a.txt")), to = to
         let job = job(.move, [file], nil)
         job.beforeRename = { try? Data("old".utf8).write(to: to.appendingPathComponent("a.txt")) }
-        job.onLateConflict = { _, _ in nil }
+        job.onConflict = { _ in nil }
         #expect(job.run().outcome == .cancelled && read(to, "a.txt") == "old" && read(from, "a.txt") == "new" && names(to) == ["a.txt"])
     }
 
@@ -276,12 +277,19 @@ import Testing
             _ = try write("old", to.appendingPathComponent(name))
             return try write("new", from.appendingPathComponent(name))
         }
+        func run(_ answer: @escaping (Conflict) -> ConflictAnswer?) -> JobReport {
+            let job = job(.copy, files, nil)
+            job.onConflict = answer
+            return job.run()
+        }
+        #expect(run { _ in nil }.outcome == .cancelled && names(to) == ["a", "b", "c"])
+        var left: [Int] = []
+        #expect(run { left.append($0.left); return left.count == 1 ? ConflictAnswer(.replace) : ConflictAnswer(.skip, isForAll: true) }.outcome == .verified)
+        #expect(left == [3, 2] && read(to, "a") == "new" && read(to, "b") == "old" && read(to, "c") == "old" && names(to).count == 3)
+        // «a» теперь совпадает, о нём не спрашивают. Имя подходит одному, остальные получают номера.
         var asked = 0
-        let skipped = NameConflict.resolve(files, in: to) { _, _ in asked += 1; return asked == 1 ? (.replace, false) : (.skip, true) }
-        #expect(asked == 2 && skipped == [files[0]: .replace, files[1]: .skip, files[2]: .skip])
-        let renamed = NameConflict.resolve(files, in: to) { file, _ in (.rename("z"), true) }
-        #expect(renamed?[files[0]] == .rename("z") && renamed?[files[2]] == .rename(NameConflict.freeName(for: files[2], in: to)))
-        #expect(NameConflict.resolve(files, in: to) { _, _ in nil } == nil)
+        #expect(run { _ in asked += 1; return ConflictAnswer(.rename("z"), isForAll: true) }.outcome == .verified)
+        #expect(asked == 1 && names(to) == ["a", "b", "c", "c 2", "z"] && read(to, "z") == "new" && read(to, "c 2") == "new")
     }
 }
 

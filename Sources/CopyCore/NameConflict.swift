@@ -7,6 +7,37 @@ public enum ConflictChoice: Sendable, Equatable {
     /// Поставить на место прежнего. Прежний уходит в Корзину, когда новый уже проверен.
     case replace
     case skip
+    /// Слить папки: добавить недостающее, прежнее не трогать.
+    case merge(DifferentFiles)
+}
+
+/// Что при слиянии папок делать с файлами, у которых имя одно, а содержимое разное.
+public enum DifferentFiles: Sendable, Equatable, CaseIterable {
+    case keepBoth, keepOld, replaceOld
+}
+
+/// Вопрос человеку. Всё нужное для ответа уже посчитано.
+public struct Conflict: Sendable {
+    public enum Kind: Sendable { case file, package, folder }
+    public let job: JobKind
+    public let source: URL
+    public let existing: URL
+    public let kind: Kind
+    /// Есть только у папок и пакетов.
+    public let difference: Difference?
+    /// Сколько вопросов такого же вида осталось вместе с этим.
+    public let left: Int
+    /// Имя заняли, пока шло копирование.
+    public let isLate: Bool
+}
+
+public struct ConflictAnswer: Sendable {
+    public let choice: ConflictChoice
+    public let isForAll: Bool
+    public init(_ choice: ConflictChoice, isForAll: Bool = false) {
+        self.choice = choice
+        self.isForAll = isForAll
+    }
 }
 
 public enum NameConflict {
@@ -15,7 +46,7 @@ public enum NameConflict {
         guard let target = try? FileOps.real(folder.path) else { return [] }
         return files.filter { file in
             guard FileOps.exists(target + "/" + file.lastPathComponent) else { return false }
-            return (try? FileOps.real(file.deletingLastPathComponent().path)) != target
+            return !FileOps.isSame(file.deletingLastPathComponent().resolvingSymlinksInPath().path, target)
         }
     }
 
@@ -38,20 +69,5 @@ public enum NameConflict {
     /// Есть ли у диска Корзина. На сетевых дисках её обычно нет.
     public static func hasTrash(_ folder: URL) -> Bool {
         (try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask, appropriateFor: folder, create: false)) != nil
-    }
-
-    /// Спрашивает о каждом совпадении. `ask` возвращает ответ и галочку «Для всех»; пустой ответ отменяет всё.
-    public static func resolve(_ taken: [URL], in folder: URL, ask: (URL, Int) -> (ConflictChoice, Bool)?) -> [URL: ConflictChoice]? {
-        var answers: [URL: ConflictChoice] = [:]
-        for (index, file) in taken.enumerated() {
-            guard let (choice, isForAll) = ask(file, taken.count - index) else { return nil }
-            answers[file] = choice
-            guard isForAll else { continue }
-            for other in taken[(index + 1)...] {
-                if case .rename = choice { answers[other] = .rename(freeName(for: other, in: folder)) } else { answers[other] = choice }
-            }
-            break
-        }
-        return answers
     }
 }

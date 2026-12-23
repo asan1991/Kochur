@@ -140,6 +140,7 @@ private struct ActiveJob: View {
         if queue.isPaused { return "Пауза" }
         switch queue.progress.phase {
         case .waiting, .scanning: return "Считаю файлы"
+        case .comparing: return "Сравниваю"
         case .copying: return job.kind == .move ? "Перемещение" : "Копирование"
         case .verifying: return "Проверка хэш-сумм"
         case .finishing, .done: return "Завершаю"
@@ -148,7 +149,7 @@ private struct ActiveJob: View {
 
     var body: some View {
         let progress = queue.progress
-        let isVerifying = progress.phase == .verifying
+        let isVerifying = progress.phase == .verifying || progress.phase == .comparing
         let tint = Palette.tint(progress.phase)
         VStack(alignment: .leading, spacing: 8 * scale) {
             Header(title: title) {
@@ -166,7 +167,7 @@ private struct ActiveJob: View {
                 if isVerifying {
                     Figure(label: "Всего", value: "\(progress.filesTotal)")
                     Figure(label: "Осталось", value: Format.bytes(progress.verifyTotal - progress.verifyDone))
-                    Figure(label: "Скопировано", value: Format.bytes(progress.verifyDone))
+                    Figure(label: progress.phase == .comparing ? "Сверено" : "Скопировано", value: Format.bytes(progress.verifyDone))
                 } else {
                     Figure(label: "Осталось файлов", value: "\(progress.filesLeft) из \(progress.filesTotal)")
                     Figure(label: "Осталось данных", value: Format.bytes(progress.bytesLeft))

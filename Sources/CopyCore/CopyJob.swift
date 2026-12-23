@@ -13,15 +13,15 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     public let destination: URL
     /// Ответы, полученные до начала.
     public let choices: [URL: ConflictChoice]
-    /// Имя заняли, пока шло копирование. Вызывается из рабочего потока и ждёт ответа; пустой ответ отменяет задание.
-    public var onLateConflict: ((URL, URL) -> ConflictChoice?)?
+    /// В папке уже есть другой объект с таким именем. Вызывается из рабочего потока и ждёт ответа; пустой ответ отменяет задание.
+    public var onConflict: ((Conflict) -> ConflictAnswer?)?
     public static let partialSuffix = ".копируется"
     /// Папка, где прежний объект ждёт, пока проверится новый.
     static let asideSuffix = ".заменяется"
 
     /// Убирает прежний объект. В тестах подменяется, чтобы не трогать настоящую Корзину.
-    var hasTrash: (URL) -> Bool = NameConflict.hasTrash
-    var trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    package var hasTrash: (URL) -> Bool = NameConflict.hasTrash
+    package var trash: (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     /// Для тестов: вызывается после записи, до проверки.
     var beforeVerify: (([String]) -> Void)?
@@ -33,6 +33,10 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     /// Для тестов: перемещение внутри одного диска, прямо перед переименованием и сразу после него.
     var beforeRename: (() -> Void)?
     var afterRename: (([String]) -> Void)?
+    /// Для тестов: сравнение и ответы получены, запись ещё не началась.
+    var afterCompare: (() -> Void)?
+    /// Для тестов: копии проверены, сейчас они получат имена.
+    var beforePublish: (() -> Void)?
 
     private let gate = NSCondition()
     private var paused = false
@@ -43,26 +47,20 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     /// Настоящий путь папки назначения, без символических ссылок.
     private var folder = ""
     private var problems: [String] = []
+    private var notices: [String] = []
+    private var merges: [Merge] = []
+    /// Объекты, у которых прочитался не весь список файлов.
+    private var unread: Set<Int> = []
     private var hiddenProblems = 0
-
-    private final class Entry {
-        enum Kind { case folder, file, link }
-        let relative: String
-        let kind: Kind
-        let info: stat
-        var sourceHash: Data?
-        var copyHash: Data?
-        var isCopied = false
-        init(_ relative: String, _ kind: Kind, _ info: stat) {
-            self.relative = relative
-            self.kind = kind
-            self.info = info
-        }
-        var size: Int64 { kind == .file ? Int64(info.st_size) : 0 }
-    }
+    /// Сколько частей каждого объекта ещё не сверено.
+    private var unverified: [Int: Int] = [:]
 
     private final class Root {
         let source: String
+        /// Номер объекта из `sources`.
+        let index: Int
+        /// Папка, в которую ложится объект. При слиянии это может быть вложенная папка.
+        let folder: String
         var entries: [Entry] = []
         var partial = ""
         var final = ""
@@ -71,6 +69,9 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         var isReplacing = false
         /// Человек решил этот объект пропустить.
         var isDeclined = false
+        var isSettled = false
+        /// С чем совпало содержимое.
+        var twins: [Comparison.Item] = []
         /// Прежний объект с тем же именем, отложенный до конца проверки.
         var aside = ""
         var isRenamed = false
@@ -78,17 +79,46 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         var isSkipped = false
         /// Хотя бы один файл объекта не скопировался или не сошёлся.
         var hasProblem = false
-        init(_ source: String) {
+        /// Недостающая часть папки, которую сливают.
+        var isPart = false
+        /// Такой же объект уже лежит на месте, `final` указывает на него.
+        var isTwin = false
+        /// При сравнении имя было свободно.
+        var wasFree = false
+        /// Каким был прежний объект во время сравнения.
+        var old: Fingerprint?
+        var isVerified = false
+        var isIdle: Bool { isTwin || isDeclined || isSkipped }
+        init(_ source: String, _ index: Int, in folder: String) {
             self.source = source
+            self.index = index
+            self.folder = folder
             name = FileOps.name(source)
         }
         func apply(_ choice: ConflictChoice?) {
             if case .rename(let new) = choice, NameConflict.isPossible(new) { name = new }
+            // Человек согласился на номер, больше об этом имени не спрашиваем.
+            if case .rename("") = choice { isSettled = true }
+            // Слить можно только папки, для остального такой ответ значит «сохранить оба».
+            if case .merge = choice { isSettled = true }
             isReplacing = choice == .replace
             isDeclined = choice == .skip
         }
         var isFolder: Bool { entries.first?.kind == .folder }
+        /// Записи, которые входят в совпавшую часть.
+        func twinEntries(_ item: Comparison.Item) -> [Entry] { isPart ? entries : Array(entries[item.range]) }
         func path(_ entry: Entry, in base: String) -> String { entry.relative.isEmpty ? base : base + "/" + entry.relative }
+        func copyPath(_ entry: Entry, in base: String) -> String { entry.copyRelative.isEmpty ? base : base + "/" + entry.copyRelative }
+    }
+
+    /// Слияние одной папки: что с чем слили. Сами недостающие части лежат в `roots`.
+    private struct Merge {
+        let index: Int
+        let source: String
+        let target: String
+        let entries: [Entry]
+        /// Сколько файлов человек решил оставить как есть.
+        let left: Int
     }
 
     public init(kind: JobKind, sources: [URL], destination: URL, choices: [URL: ConflictChoice] = [:]) {
@@ -148,6 +178,8 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
             try scan()
             // Снимок свойств источника делается до любых изменений: после перемещения источника уже не будет.
             sourceProperties = properties(paths: roots.map(\.source))
+            try compareAndAsk()
+            afterCompare?()
             try planTargets()
             try hashBeforeRename()
             try copyAll()
@@ -160,38 +192,60 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
             try checkpoint()
             update { $0.phase = .finishing }
             fill(&sourceProperties, hash: \.sourceHash)
+            beforePublish?()
             try publish()
             settleAsides()
-            let isClean = problems.isEmpty
-            if isClean && kind == .move { deleteSources() }
-            copyProperties = copyInfo()
-            outcome = roots.allSatisfy(\.isDeclined) ? .cancelled : roots.allSatisfy { $0.final.isEmpty } ? .failed : !problems.isEmpty ? .problems : .verified
+            if problems.isEmpty && kind == .move {
+                deleteSources()
+                deleteTwins()
+                deleteEmptiedFolders()
+            }
+            // Часть файлов человек решил не трогать: сверять источник и папку целиком было бы нечестно.
+            copyProperties = merges.contains { $0.left > 0 } ? nil : copyInfo()
+            outcome = merges.isEmpty && roots.allSatisfy(\.isDeclined) ? .cancelled : merges.isEmpty && roots.allSatisfy { $0.final.isEmpty } ? .failed : !problems.isEmpty ? .problems : .verified
         } catch is Cancelled {
-            removePartials()
-            outcome = undoRenames() ? .cancelled : .problems
+            let isUndone = undo()
+            outcome = isUndone ? .cancelled : .problems
         } catch {
-            removePartials()
+            let isUndone = undo()
             problems.insert(error.localizedDescription, at: 0)
-            outcome = undoRenames() ? .failed : .problems
+            outcome = isUndone ? .failed : .problems
         }
         update { $0.phase = .done }
         if hiddenProblems > 0 { problems.append("И ещё ошибок: \(hiddenProblems)") }
         return JobReport(
             kind: kind, outcome: outcome, source: sourceProperties, copy: copyProperties,
-            resultPaths: roots.map(\.final).filter { !$0.isEmpty && FileOps.exists($0) },
-            problems: problems, finished: Date(), seconds: Date().timeIntervalSince(start))
+            resultPaths: results().filter { !$0.isEmpty },
+            problems: problems, finished: Date(), seconds: Date().timeIntervalSince(start), notices: notices,
+            isAllSame: outcome == .verified && !roots.isEmpty && merges.isEmpty && roots.allSatisfy(\.isTwin), results: results())
     }
 
     /// Выполняет работу над одним объектом и запоминает, появились ли при этом ошибки.
-    private func track(_ root: Root, _ index: Int, _ work: () throws -> Void) rethrows {
+    private func track(_ root: Root, _ work: () throws -> Void) rethrows {
         let before = problems.count + hiddenProblems
-        update { $0.currentSource = index }
+        update { $0.currentSource = root.index }
         try work()
         if problems.count + hiddenProblems > before { root.hasProblem = true }
     }
 
-    private func markVerified(_ root: Root, _ index: Int) {
-        if !root.hasProblem { update { $0.verifiedSources.insert(index) } }
+    private func markVerified(_ root: Root) {
+        root.isVerified = !root.hasProblem
+        if unread.contains(root.index) { return }
+        unverified[root.index, default: 1] -= root.isVerified ? 1 : 0
+        if unverified[root.index] == 0 { update { $0.verifiedSources.insert(root.index) } }
+    }
+
+    private func notice(_ text: String) {
+        if notices.count < 50 { notices.append(text) }
+    }
+
+    /// Где оказался каждый объект из задания.
+    private func results() -> [String] {
+        sources.indices.map { index in
+            if let merge = merges.first(where: { $0.index == index }) { return merge.target }
+            let path = roots.first { $0.index == index }?.final ?? ""
+            return !path.isEmpty && FileOps.exists(path) ? path : ""
+        }
     }
 
     private func note(_ problem: String) {
@@ -217,22 +271,155 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         for (index, url) in sources.enumerated() {
             let parent = try FileOps.real(url.standardizedFileURL.deletingLastPathComponent().path)
             let path = (parent as NSString).appendingPathComponent(url.standardizedFileURL.lastPathComponent)
-            let root = Root(path)
+            let root = Root(path, index, in: target)
             root.apply(choices[url])
-            try track(root, index) { try list(root, "", try FileOps.safeInfo(path)) }
-            if root.isFolder && (target == path || target.hasPrefix(path + "/")) {
+            try track(root) { try list(root, "", try FileOps.safeInfo(path)) }
+            if root.isFolder && FileOps.isInside(target, path) {
                 throw CopyError("Нельзя поместить папку «\(url.lastPathComponent)» в неё саму")
             }
-            if kind == .move && parent == target {
+            if kind == .move && FileOps.isSame(parent, target) {
                 throw CopyError("«\(url.lastPathComponent)» уже лежит в этой папке")
             }
+            if root.hasProblem { unread.insert(index) }
             roots.append(root)
         }
         guard !roots.isEmpty else { throw CopyError("Нечего копировать") }
+        countWork()
+    }
+
+    private func countWork() {
+        let work = roots.filter { !$0.isIdle }
+        unverified = Dictionary(work.map { ($0.index, 1) }, uniquingKeysWith: +)
         update { state in
-            state.filesTotal = roots.reduce(0) { $0 + $1.entries.lazy.filter { $0.kind != .folder }.count }
-            state.bytesTotal = roots.reduce(0) { $0 + $1.entries.reduce(0) { $0 + $1.size } }
+            state.filesTotal = work.reduce(0) { $0 + $1.entries.lazy.filter { $0.kind != .folder }.count }
+            state.bytesTotal = work.reduce(0) { $0 + $1.entries.reduce(0) { $0 + $1.size } }
         }
+    }
+
+    // MARK: Сравнение с тем, что уже есть
+
+    /// Сравнивает занятые имена с источником, спрашивает о различиях и раскладывает слияние на обычные части.
+    private func compareAndAsk() throws {
+        let taken = roots.filter { root in
+            let path = root.folder + "/" + FileOps.name(root.source)
+            // Копия рядом с оригиналом просто получает номер, как в Finder.
+            return FileOps.exists(path) && !FileOps.isSame((root.source as NSString).deletingLastPathComponent, root.folder) && !isNested(root, path)
+        }.filter { root in
+            guard let choice = choices[sources[root.index]] else { return onConflict != nil }
+            if case .merge = choice { return true }
+            return false
+        }
+        guard !taken.isEmpty else { return }
+
+        let comparisons = taken.map { Comparison(source: $0.source, entries: $0.entries, target: $0.folder + "/" + FileOps.name($0.source)) }
+        update { state in
+            state.phase = .comparing
+            state.verifyDone = 0
+            state.verifyTotal = comparisons.reduce(0) { $0 + $1.bytesToHash }
+        }
+        for (root, comparison) in zip(taken, comparisons) {
+            try checkpoint()
+            update {
+                $0.currentSource = root.index
+                $0.currentFile = root.name
+            }
+            try comparison.hash(tick: tickVerify)
+        }
+
+        var questions: [(Root, Comparison, Conflict.Kind)] = []
+        for (root, comparison) in zip(taken, comparisons) {
+            let whole = comparison.items.first { $0.range.lowerBound == 0 }
+            if whole?.state == .clash {
+                notice("\(root.name): в папке лежит объект другого вида с таким именем, новый сохранён рядом")
+                root.isSettled = true
+            } else if whole?.state == .same || (whole == nil && comparison.difference.isIdentical) {
+                becomeTwin(root, comparison)
+            } else if whole?.state != .missing {
+                root.old = whole?.old
+                questions.append((root, comparison, comparison.isMergeable ? .folder : root.isFolder ? .package : .file))
+            }
+        }
+        var forAll: [Conflict.Kind: ConflictChoice] = [:]
+        for (index, (root, comparison, conflictKind)) in questions.enumerated() {
+            let path = root.folder + "/" + root.name
+            var choice = choices[sources[root.index]] ?? forAll[conflictKind]
+            if choice == nil {
+                try checkpoint()
+                let left = questions[index...].lazy.filter { $0.2 == conflictKind }.count
+                guard let answer = onConflict?(Conflict(
+                    job: kind, source: URL(fileURLWithPath: root.source), existing: URL(fileURLWithPath: path), kind: conflictKind,
+                    difference: root.isFolder ? comparison.difference : nil, left: left, isLate: false)) else { throw Cancelled() }
+                choice = answer.choice
+                if answer.isForAll {
+                    // Имя для одного объекта другим не подходит: они получат номера.
+                    if case .rename = answer.choice { forAll[conflictKind] = .rename("") } else { forAll[conflictKind] = answer.choice }
+                }
+            }
+            if case .merge(let rule) = choice {
+                if conflictKind == .folder { split(root, comparison, rule) }
+            } else {
+                root.apply(choice)
+            }
+        }
+        countWork()
+        update { state in
+            for index in sources.indices where !unread.contains(index) {
+                let mine = roots.filter { $0.index == index }
+                if mine.allSatisfy(\.isTwin) { state.verifiedSources.insert(index) }
+                if mine.allSatisfy(\.isTwin) && !merges.contains(where: { $0.index == index }) { state.sameSources.insert(index) }
+            }
+        }
+    }
+
+    /// Источник внутри того, что лежит под этим именем, или наоборот. Такое не сливаем и не заменяем, новый получает номер.
+    private func isNested(_ root: Root, _ path: String) -> Bool {
+        // Сам объект не в счёт: второе имя того же файла – это не вложенность, его узнаёт сравнение.
+        FileOps.isInside((root.source as NSString).deletingLastPathComponent, path)
+            || FileOps.isInside((path as NSString).deletingLastPathComponent, root.source)
+    }
+
+    private func becomeTwin(_ root: Root, _ comparison: Comparison) {
+        root.isTwin = true
+        root.isVerified = true
+        root.final = root.folder + "/" + root.name
+        root.twins = comparison.items
+    }
+
+    /// Раскладывает слияние на части: каждая недостающая часть – обычный объект со своей папкой назначения.
+    private func split(_ root: Root, _ comparison: Comparison, _ rule: DifferentFiles) {
+        var parts: [Root] = [], left = 0
+        for item in comparison.items {
+            let entries = Array(root.entries[item.range]), first = entries[0]
+            let isLeft = rule == .keepOld && item.state != .same && item.state != .missing
+            if isLeft {
+                left += 1
+                continue
+            }
+            let part = Root(root.source + "/" + first.relative, root.index, in: (item.target as NSString).deletingLastPathComponent)
+            part.isPart = true
+            part.entries = entries.map { entry in
+                let new = Entry(entry.path(inside: first) ?? "", entry.kind, entry.info)
+                (new.sourceHash, new.copyHash, new.twin) = (entry.sourceHash, entry.copyHash, entry.twin)
+                return new
+            }
+            switch item.state {
+            case .same:
+                part.isTwin = true
+                part.isVerified = true
+                part.final = item.target
+                part.twins = [item]
+            case .missing: part.wasFree = true
+            case .different:
+                part.isReplacing = rule == .replaceOld
+                part.old = item.old
+            case .clash: break
+            }
+            parts.append(part)
+        }
+        if left > 0 { notice("\(root.name): оставлены прежние файлы, которые отличаются: \(left)") }
+        merges.append(Merge(index: root.index, source: root.source, target: root.folder + "/" + root.name, entries: root.entries, left: left))
+        let place = roots.firstIndex { $0 === root }!
+        roots.replaceSubrange(place...place, with: parts)
     }
 
     private func list(_ root: Root, _ relative: String, _ info: stat) throws {
@@ -263,12 +450,12 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     }
 
     private func planTargets() throws {
-        let place = try FileOps.info(folder)
+        let place = try FileOps.info(folder), canClone = FileOps.fileSystem(folder) == "apfs"
         var needed: Int64 = 0
         for root in roots {
             let isSameDisk = root.entries[0].info.st_dev == place.st_dev
-            root.isRenamed = isSameDisk && kind == .move
-            if !isSameDisk { needed += root.entries.reduce(0) { $0 + $1.size } }
+            root.isRenamed = isSameDisk && kind == .move && !root.isIdle
+            if !root.isIdle && !root.isRenamed && !(isSameDisk && canClone) { needed += root.entries.reduce(0) { $0 + $1.size } }
         }
         let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
         if needed > 0, let values = try? destination.resourceValues(forKeys: keys) {
@@ -283,7 +470,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     // MARK: Перемещение внутри одного диска
 
     private func files(renamed: Bool) -> [(Root, Entry)] {
-        roots.filter { $0.isRenamed == renamed && !$0.isSkipped }
+        roots.filter { $0.isRenamed == renamed && !$0.isIdle }
             .flatMap { root in root.entries.filter { $0.kind == .file }.map { (root, $0) } }
     }
 
@@ -298,14 +485,15 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     private func hashBeforeRename() throws {
         let files = files(renamed: true)
         guard roots.contains(where: \.isRenamed) else { return }
-        let isAlone = roots.allSatisfy(\.isRenamed)
+        let isAlone = roots.allSatisfy { $0.isRenamed || $0.isIdle }
         update { state in
             state.phase = .verifying
+            state.verifyDone = 0
             // Если копировать больше нечего, суммы «до» и «после» идут одним ходом проверки.
             state.verifyTotal = size(files) * (isAlone ? 2 : 1)
         }
-        for (index, root) in roots.enumerated() where root.isRenamed {
-            try track(root, index) {
+        for root in roots where root.isRenamed {
+            try track(root) {
                 for entry in root.entries where entry.kind == .file {
                     try checkpoint()
                     let path = root.path(entry, in: root.source)
@@ -328,8 +516,8 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     /// Суммы «после». Файлы здесь никогда не удаляются, даже если сумма не совпала.
     private func hashAfterRename() throws {
-        for (index, root) in roots.enumerated() where root.isRenamed && !root.isSkipped && !root.isDeclined {
-            try track(root, index) {
+        for root in roots where root.isRenamed && !root.isIdle {
+            try track(root) {
                 for entry in root.entries where entry.kind == .file {
                     try checkpoint()
                     let path = root.path(entry, in: root.final)
@@ -340,26 +528,38 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
                     } catch { try note(error, FileOps.name(path)) }
                 }
             }
-            markVerified(root, index)
+            markVerified(root)
         }
     }
 
     // MARK: Замена объекта с тем же именем
 
+    /// Во время сравнения имя было свободно, а теперь занято: чужой файл не трогаем, новый получит номер.
+    private func noticeIfTaken(_ root: Root) {
+        if root.wasFree && FileOps.exists(root.folder + "/" + root.name) {
+            notice("\(root.name): имя уже занял другой файл, сохранены оба")
+        }
+    }
+
     private func isBlocked(_ root: Root) -> Bool {
-        let path = folder + "/" + root.name
+        let path = root.folder + "/" + root.name
         // Копия рядом с оригиналом просто получает номер.
         return !root.isReplacing && path != root.source && FileOps.exists(path)
     }
 
     /// Перед самым появлением копий: если имя за это время заняли, спрашивает ещё раз.
     private func askLateConflicts() throws {
-        guard let onLateConflict else { return }
-        for root in roots where !root.isSkipped && !root.isDeclined {
+        guard let onConflict else { return }
+        for root in roots where !root.isIdle && !root.isPart && !root.isSettled {
             while isBlocked(root) {
                 try checkpoint()
-                guard let choice = onLateConflict(URL(fileURLWithPath: root.source), URL(fileURLWithPath: folder + "/" + root.name)) else { throw Cancelled() }
-                root.apply(choice)
+                let path = root.folder + "/" + root.name
+                root.old = (try? FileOps.safeInfo(path)).map(Fingerprint.init)
+                guard let answer = onConflict(Conflict(
+                    job: kind, source: URL(fileURLWithPath: root.source), existing: URL(fileURLWithPath: path),
+                    kind: root.isFolder ? .package : .file, difference: nil, left: 1, isLate: true)) else { throw Cancelled() }
+                root.apply(answer.choice)
+                if root.isSettled { break }
                 if root.isDeclined { break }
             }
         }
@@ -370,8 +570,11 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     /// Освобождает имя для нового объекта: прежний откладывается рядом, в папку «Имя.заменяется».
     private func setAside(_ root: Root) throws {
-        let path = folder + "/" + root.name
+        let path = root.folder + "/" + root.name
         guard root.isReplacing, root.aside.isEmpty, let old = try? FileOps.safeInfo(path) else { return }
+        if let expected = root.old, expected != Fingerprint(old) {
+            return notice("\(root.name): прежний файл изменился после сравнения, поэтому сохранены оба")
+        }
         // Прежним может оказаться сам источник, папка, в которой он лежит, или то, что положило это же задание.
         let isSame = { (other: String) in
             guard let info = try? FileOps.info(other) else { return false }
@@ -385,7 +588,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
                 place = (place as NSString).deletingLastPathComponent
             }
         }
-        let box = FileOps.freePath(in: folder, name: String(root.name.prefix(100)) + Self.asideSuffix, isFolder: true)
+        let box = FileOps.freePath(in: root.folder, name: String(root.name.prefix(100)) + Self.asideSuffix, isFolder: true)
         try FileOps.makeFolder(box)
         do {
             guard try FileOps.renameExclusive(path, box + "/" + root.name) else { throw CopyError("не удалось заменить «\(root.name)»") }
@@ -394,12 +597,18 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
             throw error
         }
         root.aside = box + "/" + root.name
+        // Файл могли подменить в последний миг: тогда возвращаем его и сохраняем оба.
+        let moved = try? FileOps.safeInfo(root.aside)
+        guard let moved, moved.st_ino == old.st_ino, moved.st_size == old.st_size, isUnchanged(moved, old) else {
+            putBack(root)
+            return notice("\(root.name): прежний файл изменился во время замены, поэтому сохранены оба")
+        }
     }
 
     private func putBack(_ root: Root) {
         guard !root.aside.isEmpty else { return }
         while true {
-            let path = FileOps.freePath(in: folder, name: root.name, isFolder: FileOps.isFolder(root.aside))
+            let path = FileOps.freePath(in: root.folder, name: root.name, isFolder: FileOps.isFolder(root.aside))
             guard let isMoved = try? FileOps.renameExclusive(root.aside, path) else {
                 return note("\(root.name): прежний объект лежит в «\(root.aside)»")
             }
@@ -414,7 +623,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         for root in roots where !root.aside.isEmpty {
             if !root.hasProblem && !root.final.isEmpty {
                 // Нет Корзины: прежний объект остаётся рядом, об этом человека предупредил вопрос.
-                if !hasTrash(URL(fileURLWithPath: folder)) {
+                if !hasTrash(URL(fileURLWithPath: root.folder)) {
                     putBack(root)
                     continue
                 }
@@ -449,10 +658,11 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     /// Перемещение внутри одного диска – это смена адреса файла, сами данные остаются на месте.
     private func renameWhatStaysOnDisk() throws {
-        for root in roots where root.isRenamed && !root.isSkipped && !root.isDeclined {
+        for root in roots where root.isRenamed && !root.isIdle {
             try setAside(root)
+            noticeIfTaken(root)
             while true {
-                let path = FileOps.freePath(in: folder, name: root.name, isFolder: root.isFolder)
+                let path = FileOps.freePath(in: root.folder, name: root.name, isFolder: root.isFolder)
                 if try FileOps.renameExclusive(root.source, path) {
                     root.final = path
                     break
@@ -466,16 +676,19 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     // MARK: 2. Копирование
 
     private func copyAll() throws {
-        guard roots.contains(where: { !$0.isRenamed }) else { return }
+        guard roots.contains(where: { !$0.isRenamed && !$0.isIdle }) else { return }
         update { $0.phase = .copying }
-        for (index, root) in roots.enumerated() where !root.isRenamed {
-            try track(root, index) {
+        for root in roots where !root.isRenamed && !root.isIdle {
+            try track(root) {
+                var folders: [String: String] = [:]
                 let name = String(FileOps.name(root.source).prefix(100)) + Self.partialSuffix
-                root.partial = FileOps.freePath(in: folder, name: name, isFolder: true)
+                root.partial = FileOps.freePath(in: root.folder, name: name, isFolder: true)
                 for entry in root.entries {
                     try checkpoint()
                     let source = root.path(entry, in: root.source)
-                    let target = root.path(entry, in: root.partial)
+                    // Диск назначения мог слить два имени в одно: второй файл сохраняем под номером, а не поверх первого.
+                    if !entry.relative.isEmpty { settleName(entry, in: root, &folders) }
+                    let target = root.copyPath(entry, in: root.partial)
                     do { try copy(entry, source, target) } catch {
                         try note(error, FileOps.name(source))
                         // Папка целиком не создалась: её содержимое копировать некуда, переходим к следующему объекту.
@@ -485,6 +698,19 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
                 }
             }
         }
+    }
+
+    private func settleName(_ entry: Entry, in root: Root, _ folders: inout [String: String]) {
+        let parent = (entry.relative as NSString).deletingLastPathComponent
+        let base = folders[parent] ?? parent
+        entry.copyRelative = base.isEmpty ? entry.name : base + "/" + entry.name
+        let path = root.copyPath(entry, in: root.partial)
+        if FileOps.exists(path) {
+            let new = FileOps.name(FileOps.freePath(in: (path as NSString).deletingLastPathComponent, name: entry.name, isFolder: entry.kind == .folder))
+            entry.copyRelative = base.isEmpty ? new : base + "/" + new
+            notice("\(entry.name): на этом диске имя совпало с соседним, сохранено как «\(new)»")
+        }
+        if entry.kind == .folder && entry.copyRelative != entry.relative { folders[entry.relative] = entry.copyRelative }
     }
 
     private func copy(_ entry: Entry, _ source: String, _ target: String) throws {
@@ -548,7 +774,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     // MARK: 3. Проверка
 
     private func verifyAll() throws {
-        let copied = roots.filter { !$0.isRenamed }
+        let copied = roots.filter { !$0.isRenamed && !$0.isIdle }
         guard !copied.isEmpty else { return }
         beforeVerify?(copied.map(\.partial))
         let files = copied.flatMap { root in root.entries.filter { $0.kind == .file && $0.isCopied }.map { (root, $0) } }
@@ -559,12 +785,12 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         }
         copied.forEach { FileOps.flushDrive($0.partial) }
 
-        for (index, root) in roots.enumerated() where !root.isRenamed {
-            try track(root, index) {
+        for root in roots where !root.isRenamed && !root.isIdle {
+            try track(root) {
                 for entry in root.entries where entry.kind == .file && entry.isCopied {
                     try checkpoint()
                     let source = root.path(entry, in: root.source)
-                    let target = root.path(entry, in: root.partial)
+                    let target = root.copyPath(entry, in: root.partial)
                     update { $0.currentFile = FileOps.name(source) }
                     let tick = { (count: Int) throws in
                         try self.checkpoint()
@@ -587,7 +813,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
                     } catch { try note(error, FileOps.name(source)) }
                 }
             }
-            markVerified(root, index)
+            markVerified(root)
         }
     }
 
@@ -608,19 +834,29 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     // MARK: 4. Завершение
 
+    /// Свойства папок – с конца, когда внутри уже ничего не меняется.
+    private func finishFolders(_ root: Root) {
+        for entry in root.entries.reversed() where entry.kind == .folder && entry.isCopied {
+            let target = root.copyPath(entry, in: root.partial)
+            copyAttributes(root.path(entry, in: root.source), target)
+            FileOps.applyModeAndDates(entry.info, to: target)
+        }
+    }
+
     private func publish() throws {
-        for root in roots where !root.isRenamed && !root.isDeclined {
-            guard FileOps.exists(root.partial) else { continue }
-            // Свойства папок – с конца, когда внутри уже ничего не меняется.
-            for entry in root.entries.reversed() where entry.kind == .folder && entry.isCopied {
-                let target = root.path(entry, in: root.partial)
-                copyAttributes(root.path(entry, in: root.source), target)
-                FileOps.applyModeAndDates(entry.info, to: target)
+        for root in roots where !root.isRenamed && !root.isIdle && root.final.isEmpty {
+            guard FileOps.exists(root.partial) else {
+                // Готовая копия исчезла: диск отключили или её кто-то удалил. Оригиналы трогать нельзя.
+                note("\(root.name): копия пропала до завершения, возможно, диск отключился")
+                root.hasProblem = true
+                continue
             }
+            finishFolders(root)
             // Копию с ошибками на место прежнего не ставим.
             if !root.hasProblem { try setAside(root) }
+            noticeIfTaken(root)
             while true {
-                let path = FileOps.freePath(in: folder, name: root.name, isFolder: root.isFolder)
+                let path = FileOps.freePath(in: root.folder, name: root.name, isFolder: root.isFolder)
                 if try FileOps.renameExclusive(root.partial, path) {
                     root.final = path
                     break
@@ -631,13 +867,17 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
 
     /// Удаляет исходники. Сюда попадаем, только если совпали хэши всех файлов.
     private func deleteSources() {
-        for root in roots where !root.isRenamed && !root.isDeclined {
+        let copied = roots.filter { !$0.isRenamed && !$0.isIdle }
+        copied.last.map { FileOps.flushDrive($0.folder) }
+        for root in copied {
             for entry in root.entries where entry.kind != .folder {
                 let path = root.path(entry, in: root.source)
                 guard entry.isCopied, entry.kind == .link || (entry.copyHash != nil && entry.copyHash == entry.sourceHash),
-                    let now = try? FileOps.safeInfo(path), isUnchanged(now, entry.info)
+                    let now = try? FileOps.safeInfo(path), isUnchanged(now, entry.info),
+                    // Копия прямо сейчас стоит под своим именем: диск на месте.
+                    !root.final.isEmpty, let copy = try? FileOps.safeInfo(root.copyPath(entry, in: root.final)), entry.kind == .link || copy.st_size == now.st_size
                 else {
-                    note("\(FileOps.name(path)): оригинал оставлен на месте, он изменился после копирования")
+                    note("\(FileOps.name(path)): оригинал оставлен на месте, он или его копия изменились после копирования")
                     continue
                 }
                 if !FileOps.remove(path) { note("\(FileOps.name(path)): копия готова, но оригинал не удалось удалить") }
@@ -655,8 +895,93 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
         }
     }
 
+    /// Удаляет оригиналы, точно такие же файлы которых уже лежат в назначении. Любое сомнение – оригинал остаётся.
+    private func deleteTwins() {
+        for root in roots where root.isTwin {
+            for item in root.twins {
+                guard !item.isSelf else {
+                    notice("\(root.name): это тот же самый файл, он оставлен на месте")
+                    continue
+                }
+                if item.state == .same { deleteTwin(root, item) }
+            }
+        }
+    }
+
+    private func deleteTwin(_ root: Root, _ item: Comparison.Item) {
+        // Сначала проверяем всё, потом удаляем: пакет не должен остаться наполовину удалённым.
+        let entries = root.twinEntries(item)
+        let place = { (entry: Entry) in
+            let rest = entry.path(inside: entries[0]) ?? ""
+            return rest.isEmpty ? item.target : item.target + "/" + rest
+        }
+        var files: [String] = []
+        for entry in entries where entry.kind != .folder {
+            let source = root.path(entry, in: root.source), name = FileOps.name(source)
+            if Comparison.isService(name) { continue }
+            let target = place(entry)
+            guard let mine = try? FileOps.safeInfo(source), let other = try? FileOps.safeInfo(target),
+                Fingerprint(mine) == Fingerprint(entry.info), Fingerprint(other) == entry.twin, !(mine.st_dev == other.st_dev && mine.st_ino == other.st_ino),
+                entry.kind == .link || (entry.sourceHash != nil && entry.sourceHash == entry.copyHash && mine.st_size == other.st_size)
+            else { return notice("\(name): оригинал оставлен, файлы изменились после сравнения") }
+            guard (try? FileOps.missingAttributes(from: source, to: target))?.isEmpty == true else {
+                return notice("\(name): содержимое совпадает, но метки или другие атрибуты отличаются, поэтому оригинал оставлен")
+            }
+            files.append(source)
+        }
+        for path in files where !FileOps.remove(path) { note("\(FileOps.name(path)): такой же файл уже есть, но оригинал не удалось удалить") }
+        removeFolders(entries.filter { $0.kind == .folder }.map { (root.path($0, in: root.source), place($0)) })
+    }
+
+    private func deleteEmptiedFolders() {
+        for merge in merges {
+            removeFolders(merge.entries.filter { $0.kind == .folder }.map { entry in
+                let rest = entry.relative.isEmpty ? "" : "/" + entry.relative
+                return (merge.source + rest, merge.target + rest)
+            })
+            if FileOps.exists(merge.source) { notice("\(FileOps.name(merge.source)): исходная папка осталась, в ней есть неперемещённые файлы") }
+        }
+        for root in roots where root.isTwin && root.isFolder && !root.isPart {
+            removeFolders(root.entries.filter { $0.kind == .folder }.map { (root.path($0, in: root.source), root.path($0, in: root.final)) })
+        }
+    }
+
+    /// Удаляет только пустые папки, начиная с вложенных. Служебный файл Finder пустоте не мешает.
+    /// Папка с метками, которых нет у папки назначения, остаётся: вместе с ней пропали бы и метки.
+    private func removeFolders(_ paths: [(source: String, target: String)]) {
+        for (path, target) in paths.reversed() where FileOps.exists(path) {
+            if FileOps.exists(target), (try? FileOps.missingAttributes(from: path, to: target))?.isEmpty != true {
+                notice("\(FileOps.name(path)): у исходной папки свои метки или атрибуты, поэтому она оставлена")
+                continue
+            }
+            if FileOps.remove(path, isFolder: true) { continue }
+            if (try? FileManager.default.contentsOfDirectory(atPath: path)) == [".DS_Store"] {
+                FileOps.remove(path + "/.DS_Store")
+                FileOps.remove(path, isFolder: true)
+            }
+        }
+    }
+
+    /// Отмена или сбой. При слиянии уже проверенные новые файлы остаются, всё остальное возвращается как было.
+    private func undo() -> Bool {
+        var kept = 0
+        for root in roots where root.isPart && !root.isTwin && !root.isRenamed {
+            if root.final.isEmpty && root.isVerified && !root.isReplacing && !root.partial.isEmpty {
+                finishFolders(root)
+                let path = FileOps.freePath(in: root.folder, name: root.name, isFolder: root.isFolder)
+                if (try? FileOps.renameExclusive(root.partial, path)) == true { root.final = path }
+            }
+            if !root.final.isEmpty { kept += root.entries.lazy.filter { $0.kind != .folder }.count }
+        }
+        removePartials()
+        let isUndone = undoRenames()
+        settleAsides()
+        if !merges.isEmpty { notice(kept > 0 ? "Успели добавиться и остались в папке проверенные файлы: \(kept)" : "В папку ничего не добавлено") }
+        return isUndone
+    }
+
     private func removePartials() {
-        for root in roots where !root.partial.isEmpty { try? FileManager.default.removeItem(atPath: root.partial) }
+        for root in roots where !root.partial.isEmpty && root.final.isEmpty { try? FileManager.default.removeItem(atPath: root.partial) }
     }
 
     // MARK: Свойства для снимка
@@ -679,7 +1004,7 @@ public final class CopyJob: @unchecked Sendable, Identifiable {
     }
 
     private func copyInfo() -> ItemProperties {
-        var result = properties(paths: roots.map(\.final).filter { !$0.isEmpty })
+        var result = properties(paths: results().filter { !$0.isEmpty })
         fill(&result, hash: \.copyHash)
         return result
     }
