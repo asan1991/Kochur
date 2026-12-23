@@ -12,6 +12,8 @@
 	<string>Kochur</string>
 	<key>CFBundleExecutable</key>
 	<string>Kochur</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.asan1991.kochur</string>
 	<key>CFBundleInfoDictionaryVersion</key>

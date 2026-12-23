@@ -16,6 +16,7 @@ cp "$bin/Kochur" "$app/Contents/MacOS/"
 cp "$bin/KochurNet" "$net/Contents/MacOS/"
 strip -x "$app/Contents/MacOS/Kochur" "$net/Contents/MacOS/KochurNet" 2>/dev/null
 cp Packaging/Info.plist "$app/Contents/"
+cp Packaging/AppIcon.icns "$app/Contents/Resources/"
 # Файл, а не пустая папка: пустые папки не попадают в патч.
 print -r -- '"CFBundleDisplayName" = "Kochur";' > "$app/Contents/Resources/ru.lproj/InfoPlist.strings"
 cp Packaging/KochurNet-Info.plist "$net/Contents/Info.plist"
